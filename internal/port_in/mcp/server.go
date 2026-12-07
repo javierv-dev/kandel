@@ -48,8 +48,7 @@ type ConflictPort interface {
 // edición concurrente para informarlos. No usa las variantes Auto* (esas son para los disparos de
 // fondo que no deben bloquear).
 type SyncPort interface {
-	Push(ctx context.Context) (service.PushResult, error)
-	Pull(ctx context.Context) (service.PullResult, error)
+	Sync(ctx context.Context, opts service.SyncOptions) (service.SyncReport, error)
 	ListConflicts(ctx context.Context) ([]domain.SyncConflict, error)
 }
 

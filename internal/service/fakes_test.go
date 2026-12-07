@@ -38,6 +38,9 @@ func (f *fakeSync) ListPending(context.Context, string, int64, int) ([]domain.Sy
 	return nil, nil
 }
 func (f *fakeSync) Ack(context.Context, string, []int64) error { return nil }
+func (f *fakeSync) CountPending(context.Context, string) (map[domain.SyncEntity]int, error) {
+	return map[domain.SyncEntity]int{}, nil
+}
 func (f *fakeSync) GetCursor(context.Context, string) (int64, error) {
 	return 0, nil
 }
@@ -92,6 +95,48 @@ func (f *fakeObs) GetBySyncID(_ context.Context, syncID string) (*domain.Memory,
 		}
 	}
 	return nil, nil
+}
+
+func (f *fakeObs) GetBySyncIDAny(_ context.Context, syncID string) (*domain.Memory, error) {
+	var best *domain.Memory
+	for _, o := range f.items {
+		if o.SyncID != syncID {
+			continue
+		}
+		c := o
+		switch {
+		case best == nil:
+			best = &c
+		case best.IsDeleted() && !c.IsDeleted():
+			best = &c
+		case best.IsDeleted() == c.IsDeleted() && c.ID > best.ID:
+			best = &c
+		}
+	}
+	return best, nil
+}
+
+func (f *fakeObs) ListForSync(ctx context.Context, afterSyncID string, limit int) ([]domain.Memory, error) {
+	ids := map[string]bool{}
+	for _, o := range f.items {
+		if o.SyncID != "" && o.SyncID > afterSyncID {
+			ids[o.SyncID] = true
+		}
+	}
+	keys := make([]string, 0, len(ids))
+	for k := range ids {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	out := make([]domain.Memory, 0, len(keys))
+	for _, k := range keys {
+		m, _ := f.GetBySyncIDAny(ctx, k)
+		out = append(out, *m)
+	}
+	return out, nil
 }
 
 func (f *fakeObs) Update(_ context.Context, id int64, o domain.Memory) (*domain.Memory, error) {

@@ -176,7 +176,7 @@ Retira la integración sin tocar el resto de la configuración de tu agente. **N
 | `config` | Leer y escribir la configuración (`~/.kandel/config`) |
 | `status` / `doctor` / `version` | Estado, diagnóstico y metadatos de build |
 | `serve` / `stop` | Daemon HTTP local (lo gestionan los hooks) |
-| `sync` | Sincronizar con el hub remoto |
+| `sync` | Sincronizar con el hub remoto (`sync status` diagnostica, `sync --full` repone todo, `sync conflicts` resuelve ediciones concurrentes) |
 | `seed` | Poblar la memoria de un repo existente |
 | `embeddings` | Mantenimiento de vectores (backfill / re-embedding) |
 | `session` / `hook` / `mcp` | Puntos de entrada que usa el agente |

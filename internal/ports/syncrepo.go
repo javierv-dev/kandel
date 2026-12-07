@@ -18,6 +18,8 @@ type SyncRepo interface {
 	// ListPending devuelve las mutaciones aún sin confirmar para un destino, en orden de Seq,
 	// a partir de afterSeq (exclusivo).
 	ListPending(ctx context.Context, target string, afterSeq int64, limit int) ([]domain.SyncMutation, error)
+	// CountPending cuenta las mutaciones sin confirmar de un destino, agrupadas por entidad.
+	CountPending(ctx context.Context, target string) (map[domain.SyncEntity]int, error)
 	// Ack confirma como replicadas las mutaciones con los Seq indicados.
 	Ack(ctx context.Context, target string, seqs []int64) error
 

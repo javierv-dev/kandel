@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -176,5 +177,127 @@ func TestCuerpoInvalidoDa400(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("un cuerpo no-JSON debe dar 400, dio %d", resp.StatusCode)
+	}
+}
+
+// newRawHub levanta el hub real con opciones y devuelve la URL base y el store (para inspección).
+func newRawHub(t *testing.T, opts ...hub.Option) string {
+	t.Helper()
+	store, err := sqlite.OpenHubStore(context.Background(), filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("OpenHubStore: %v", err)
+	}
+	srv := httptest.NewServer(hub.Handler(store, opts...))
+	t.Cleanup(func() {
+		srv.Close()
+		store.Close()
+	})
+	return srv.URL
+}
+
+func doReq(t *testing.T, method, url, body string) int {
+	t.Helper()
+	req, _ := http.NewRequest(method, url, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestHealthzSinToken(t *testing.T) {
+	base := newRawHub(t)
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatalf("healthz: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz debe dar 200 sin token, dio %d", resp.StatusCode)
+	}
+	// El cliente real lo usa como Ping.
+	if err := httpsync.NewClient(base).Ping(context.Background()); err != nil {
+		t.Fatalf("Ping contra el hub real: %v", err)
+	}
+}
+
+func TestFilasInvalidasDan400(t *testing.T) {
+	base := newRawHub(t)
+	url := base + "/memory/tok/changes"
+	cases := map[string]string{
+		"key vacía":      `{"changes":[{"key":"","op":"upsert","payload":{},"updated_at":"2026-07-07T10:00:00Z"}]}`,
+		"op vacía":       `{"changes":[{"key":"k","op":"","payload":{},"updated_at":"2026-07-07T10:00:00Z"}]}`,
+		"sin updated_at": `{"changes":[{"key":"k","op":"upsert","payload":{}}]}`,
+		"sin payload":    `{"changes":[{"key":"k","op":"upsert","updated_at":"2026-07-07T10:00:00Z"}]}`,
+		"payload null":   `{"changes":[{"key":"k","op":"upsert","payload":null,"updated_at":"2026-07-07T10:00:00Z"}]}`,
+	}
+	for name, body := range cases {
+		if code := doReq(t, http.MethodPost, url, body); code != http.StatusBadRequest {
+			t.Errorf("%s: se esperaba 400, fue %d", name, code)
+		}
+	}
+	// Y nada de eso quedó guardado.
+	changes, _, err := httpsync.NewClient(base).Pull(context.Background(), "memory", "tok", 0)
+	if err != nil || len(changes) != 0 {
+		t.Fatalf("las filas inválidas no deben guardarse: %d cambios, err %v", len(changes), err)
+	}
+}
+
+func TestCuerpoDemasiadoGrandeDa413(t *testing.T) {
+	base := newRawHub(t, hub.WithMaxBodyBytes(64))
+	body := `{"changes":[{"key":"k","op":"upsert","payload":{"x":"` + strings.Repeat("a", 200) + `"},"updated_at":"2026-07-07T10:00:00Z"}]}`
+	if code := doReq(t, http.MethodPost, base+"/memory/tok/changes", body); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("un cuerpo sobre el límite debe dar 413, dio %d", code)
+	}
+}
+
+func TestParametrosDePullInvalidosDan400(t *testing.T) {
+	base := newRawHub(t)
+	for _, q := range []string{"since=abc", "since=-1", "limit=0", "limit=x"} {
+		if code := doReq(t, http.MethodGet, base+"/memory/tok/changes?"+q, ""); code != http.StatusBadRequest {
+			t.Errorf("%s: se esperaba 400, fue %d", q, code)
+		}
+	}
+}
+
+func TestPullPaginadoTraeTodoConElClienteReal(t *testing.T) {
+	cl := httpsync.NewClient(newRawHub(t))
+	ctx := context.Background()
+	at := time.Date(2026, 7, 7, 10, 0, 0, 0, time.UTC)
+
+	// 1203 filas: más de dos páginas del cliente (500) → el cliente debe recorrerlas todas.
+	const n = 1203
+	batch := make([]ports.Change, 0, n)
+	for i := range n {
+		batch = append(batch, change(fmt.Sprintf("k%04d", i), at, `{"i":1}`))
+	}
+	if err := cl.Push(ctx, "memory", "tok", batch); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	changes, cursor, err := cl.Pull(ctx, "memory", "tok", 0)
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if len(changes) != n || cursor != n {
+		t.Fatalf("el pull paginado debe traer las %d filas con cursor %d: vino %d cursor %d", n, n, len(changes), cursor)
+	}
+}
+
+func TestHubReiniciadoDevuelveCursorMenor(t *testing.T) {
+	cl := httpsync.NewClient(newRawHub(t))
+	ctx := context.Background()
+	at := time.Date(2026, 7, 7, 10, 0, 0, 0, time.UTC)
+	if err := cl.Push(ctx, "memory", "tok", []ports.Change{change("a", at, `{}`)}); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	// El cliente cree ir por el 300 (de un hub anterior): recibe todo desde 0 y un cursor menor.
+	changes, cursor, err := cl.Pull(ctx, "memory", "tok", 300)
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if len(changes) != 1 || cursor != 1 {
+		t.Fatalf("un hub reiniciado debe servir desde 0: %d cambios cursor %d", len(changes), cursor)
 	}
 }

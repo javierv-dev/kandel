@@ -6,6 +6,7 @@ import (
 
 	"github.com/javierv-dev/kandel/internal/config"
 	"github.com/javierv-dev/kandel/internal/domain"
+	"github.com/javierv-dev/kandel/internal/service"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -38,20 +39,21 @@ func handleSync(svc Services) server.ToolHandlerFunc {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		push, err := svc.Sync.Push(ctx)
+		rep, err := svc.Sync.Sync(ctx, service.SyncOptions{Push: true, Pull: true})
 		if err != nil {
-			return mcp.NewToolResultError("error al subir (push): " + err.Error()), nil
+			return mcp.NewToolResultError("error al sincronizar: " + err.Error()), nil
 		}
-		pull, err := svc.Sync.Pull(ctx)
-		if err != nil {
-			return mcp.NewToolResultError("error al bajar (pull): " + err.Error()), nil
-		}
+		pull := rep.Pull
 
 		result := map[string]any{
-			"pushed":       push.Count,
+			"pushed":       rep.Pushed,
 			"pulled":       pull.Applied,
 			"conflicts":    pull.Conflicts,
 			"schema_drift": pull.SchemaDrift,
+		}
+		if rep.FullReason != "" {
+			result["full_pushed"] = rep.FullPushed
+			result["full_reason"] = rep.FullReason
 		}
 		if pull.SchemaDrift > 0 {
 			result["schema_drift_note"] = "algunas memorias traen campos de una versión más nueva de kandel; se preservan intactos, considera actualizar"

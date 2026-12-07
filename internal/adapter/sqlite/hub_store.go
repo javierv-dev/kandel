@@ -117,40 +117,64 @@ func (s *HubStore) Apply(ctx context.Context, ns, token string, changes []hub.Ch
 	return tx.Commit()
 }
 
-// Since devuelve las filas con server_seq > cursor en orden ascendente y el nuevo cursor.
-func (s *HubStore) Since(ctx context.Context, ns, token string, cursor int64) ([]hub.Change, int64, error) {
+// Since devuelve hasta limit filas con server_seq > cursor en orden ascendente, el nuevo cursor y si
+// quedan más. Si el cursor del cliente supera el mayor server_seq guardado, el hub no puede haberlo
+// emitido (se borró hub.db, se restauró un backup viejo o el cliente apunta a otro hub): sirve desde 0 y
+// marca Reset, para que el cliente se reponga en vez de quedarse esperando filas que nunca llegarían.
+// limit <= 0 sirve todas las filas pendientes.
+func (s *HubStore) Since(ctx context.Context, ns, token string, cursor int64, limit int) (hub.Page, error) {
+	page := hub.Page{Cursor: cursor}
+	if cursor > 0 {
+		top, err := maxSeq(ctx, s.db, ns, token)
+		if err != nil {
+			return hub.Page{}, err
+		}
+		if cursor > top {
+			cursor = 0
+			page = hub.Page{Cursor: 0, Reset: true}
+		}
+	}
+
+	// Se pide una fila de más para saber si quedan otras sin otra consulta.
+	sqlLimit := -1 // en SQLite, LIMIT -1 = sin límite
+	if limit > 0 {
+		sqlLimit = limit + 1
+	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT key, server_seq, op, payload, updated_at, project
            FROM hub_changes
           WHERE ns = ? AND token = ? AND server_seq > ?
-          ORDER BY server_seq ASC`,
-		ns, token, cursor)
+          ORDER BY server_seq ASC
+          LIMIT ?`,
+		ns, token, cursor, sqlLimit)
 	if err != nil {
-		return nil, 0, fmt.Errorf("hubstore: consultar cambios: %w", err)
+		return hub.Page{}, fmt.Errorf("hubstore: consultar cambios: %w", err)
 	}
 	defer rows.Close()
 
-	newCursor := cursor
-	var out []hub.Change
 	for rows.Next() {
+		if limit > 0 && len(page.Changes) == limit {
+			page.More = true
+			break
+		}
 		var (
 			ch        hub.Change
 			seq       int64
 			updatedAt int64
 		)
 		if err := rows.Scan(&ch.Key, &seq, &ch.Op, &ch.Payload, &updatedAt, &ch.Project); err != nil {
-			return nil, 0, fmt.Errorf("hubstore: escanear fila: %w", err)
+			return hub.Page{}, fmt.Errorf("hubstore: escanear fila: %w", err)
 		}
 		ch.UpdatedAt = time.Unix(0, updatedAt).UTC()
-		out = append(out, ch)
-		if seq > newCursor {
-			newCursor = seq
+		page.Changes = append(page.Changes, ch)
+		if seq > page.Cursor {
+			page.Cursor = seq
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("hubstore: recorrer filas: %w", err)
+		return hub.Page{}, fmt.Errorf("hubstore: recorrer filas: %w", err)
 	}
-	return out, newCursor, nil
+	return page, nil
 }
 
 // maxSeq devuelve el mayor server_seq guardado para (ns, token), o 0 si no hay filas.

@@ -32,5 +32,10 @@ type SyncClient interface {
 	Push(ctx context.Context, ns, target string, changes []Change) error
 	// Pull devuelve las filas con server_seq > cursor y el nuevo cursor (el mayor server_seq servido).
 	// Con cursor 0 devuelve el estado actual completo (arranque en frío).
+	//
+	// Si el hub responde que el cursor local iba por delante de su historial (hub reiniciado o
+	// distinto), sirve desde 0 y newCursor queda MENOR que cursor: así lo detecta el servicio.
 	Pull(ctx context.Context, ns, target string, cursor int64) (changes []Change, newCursor int64, err error)
+	// Ping comprueba que el hub responde, sin token ni datos (diagnóstico de conexión).
+	Ping(ctx context.Context) error
 }

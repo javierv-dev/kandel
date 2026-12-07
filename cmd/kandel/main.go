@@ -138,7 +138,10 @@ func run(args []string) error {
 		service.WithPostBackfill(detectionSweep(conflictService)),
 		service.WithTitleBackfill(titleVectorIndex))
 	syncClient := httpsync.NewClient(config.Resolve(config.SyncURL))
-	syncService := service.NewSyncService(syncRepo, syncClient, memoryRepo, uow, config.Resolve(config.SyncToken))
+	// El cursor del change-feed se ata al hub (URL + token): cambiar de hub arranca de cero en vez de
+	// arrastrar un cursor ajeno que haría saltarse filas.
+	syncService := service.NewSyncService(syncRepo, syncClient, memoryRepo, uow, config.Resolve(config.SyncToken),
+		service.WithSyncHubURL(config.Resolve(config.SyncURL)))
 	contextService := service.NewContextService(memoryRepo, relationRepo,
 		service.WithNormativeThreshold(normativeThreshold()),
 		service.WithJournalOpen(contextJournalOpen()),

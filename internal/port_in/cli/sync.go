@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/javierv-dev/kandel/internal/config"
 	"github.com/javierv-dev/kandel/internal/domain"
+	"github.com/javierv-dev/kandel/internal/service"
 )
 
 // syncCmd sincroniza la memoria contra el hub (modelo change-feed). Sin flags hace push + pull; con
@@ -23,67 +26,160 @@ func (syncCmd) Name() string     { return "sync" }
 func (syncCmd) Synopsis() string { return "sincroniza la memoria con el hub (push + pull)" }
 
 func (syncCmd) Run(ctx context.Context, args []string, app *App) error {
-	// Subcomando de conflictos (no toca el hub: es todo local).
-	if len(args) > 0 && args[0] == "conflicts" {
-		return runConflicts(ctx, args[1:], app)
+	// Subcomandos: conflicts (todo local) y status (diagnóstico, no cambia datos).
+	if len(args) > 0 {
+		switch args[0] {
+		case "conflicts":
+			return runConflicts(ctx, args[1:], app)
+		case "status":
+			return runSyncStatus(ctx, app)
+		}
 	}
 
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fs.SetOutput(app.Err)
 	onlyPush := fs.Bool("push", false, "solo subir lo local (no bajar)")
 	onlyPull := fs.Bool("pull", false, "solo bajar lo ajeno (no subir)")
+	full := fs.Bool("full", false, "reposición completa: publica TODAS las memorias y baja el feed entero desde 0")
 	fs.Usage = func() {
-		fmt.Fprintln(app.Err, "uso: kandel sync [--push | --pull]")
+		fmt.Fprintln(app.Err, "uso: kandel sync [--push | --pull | --full]")
+		fmt.Fprintln(app.Err, "     kandel sync status")
 		fmt.Fprintln(app.Err, "     kandel sync conflicts [--take <sync_id> | --keep <sync_id>]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *full && (*onlyPush || *onlyPull) {
+		return errors.New("--full ya sube y baja: no lo combines con --push ni --pull")
+	}
 
 	if err := requireSyncConfig(); err != nil {
 		return err
 	}
+	warnWeakToken(app)
 
 	// Sin flags (o con ambos) hace las dos direcciones; un solo flag limita a esa dirección.
 	both := *onlyPush == *onlyPull
-	doPush := both || *onlyPush
-	doPull := both || *onlyPull
-
-	var pushed, pulled, conflicts, schemaDrift int
-	if doPush {
-		res, err := app.Sync.Push(ctx)
-		if err != nil {
-			return err
-		}
-		pushed = res.Count
-	}
-	if doPull {
-		res, err := app.Sync.Pull(ctx)
-		if err != nil {
-			return err
-		}
-		pulled = res.Applied
-		conflicts = res.Conflicts
-		schemaDrift = res.SchemaDrift
+	rep, err := app.Sync.Sync(ctx, service.SyncOptions{
+		Push: both || *onlyPush,
+		Pull: both || *onlyPull,
+		Full: *full,
+	})
+	if err != nil {
+		return err
 	}
 
+	doPush, doPull := both || *onlyPush || *full, both || *onlyPull || *full
 	switch {
 	case doPush && doPull:
-		fmt.Fprintf(app.Out, "sincronizado: %d subida(s), %d bajada(s)\n", pushed, pulled)
+		fmt.Fprintf(app.Out, "sincronizado: %d subida(s), %d bajada(s)\n", rep.Pushed, rep.Pull.Applied)
 	case doPush:
-		fmt.Fprintf(app.Out, "subidas %d fila(s)\n", pushed)
+		fmt.Fprintf(app.Out, "subidas %d fila(s)\n", rep.Pushed)
 	default:
-		fmt.Fprintf(app.Out, "bajadas %d fila(s)\n", pulled)
+		fmt.Fprintf(app.Out, "bajadas %d fila(s)\n", rep.Pull.Applied)
 	}
-	if conflicts > 0 {
+	if rep.FullReason != "" && (rep.FullPushed > 0 || *full) {
+		fmt.Fprintf(app.Out, "reposición completa (%s): %d memoria(s) publicada(s) en el hub\n", rep.FullReason, rep.FullPushed)
+	}
+	if rep.Pull.Conflicts > 0 {
 		fmt.Fprintf(app.Out, "⚠️ %d edición(es) concurrente(s): se editó aquí y en otra máquina a la vez (NO se pisó nada). "+
-			"Revisa con `kandel sync conflicts`\n", conflicts)
+			"Revisa con `kandel sync conflicts`\n", rep.Pull.Conflicts)
 	}
-	if schemaDrift > 0 {
-		fmt.Fprintf(app.Out, "⚠️ %d memoria(s) traen campos de una versión más nueva de kandel (se preservan intactos; considera actualizar este binario)\n", schemaDrift)
+	if rep.Pull.SchemaDrift > 0 {
+		fmt.Fprintf(app.Out, "⚠️ %d memoria(s) traen campos de una versión más nueva de kandel (se preservan intactos; considera actualizar este binario)\n", rep.Pull.SchemaDrift)
 	}
 	return nil
+}
+
+// runSyncStatus muestra la configuración del sync, el estado local (pendientes, cursor, conflictos) y
+// si el hub responde. No cambia nada: sirve para diagnosticar antes de sincronizar.
+func runSyncStatus(ctx context.Context, app *App) error {
+	rawURL := strings.TrimSpace(config.Resolve(config.SyncURL))
+	token := strings.TrimSpace(config.Resolve(config.SyncToken))
+	fmt.Fprintf(app.Out, "hub:        %s\n", orUnset(rawURL))
+	fmt.Fprintf(app.Out, "token:      %s\n", describeToken(token))
+	fmt.Fprintf(app.Out, "automático: %s\n", autoSyncLabel())
+	if rawURL == "" || token == "" {
+		return requireSyncConfig()
+	}
+	if err := config.ValidateSyncURL(rawURL); err != nil {
+		return err
+	}
+
+	st, err := app.Sync.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if st.HubErr != nil {
+		fmt.Fprintf(app.Out, "conexión:   ❌ el hub no responde: %v\n", st.HubErr)
+	} else {
+		fmt.Fprintln(app.Out, "conexión:   ✅ el hub responde")
+	}
+	fmt.Fprintf(app.Out, "pendientes: %d memoria(s) por subir", st.PendingMemories)
+	if st.PendingOther > 0 {
+		fmt.Fprintf(app.Out, " (+%d mutación(es) de sesiones/prompts que no viajan)", st.PendingOther)
+	}
+	fmt.Fprintln(app.Out)
+	if st.Cursor == 0 {
+		fmt.Fprintln(app.Out, "cursor:     0 (nunca se sincronizó con este hub: el próximo `kandel sync` publicará todas las memorias)")
+	} else {
+		fmt.Fprintf(app.Out, "cursor:     %d\n", st.Cursor)
+	}
+	if st.Conflicts > 0 {
+		fmt.Fprintf(app.Out, "conflictos: ⚠️ %d pendiente(s): revisa con `kandel sync conflicts`\n", st.Conflicts)
+	} else {
+		fmt.Fprintln(app.Out, "conflictos: ninguno")
+	}
+	return nil
+}
+
+// minStrongTokenLen es la longitud mínima de un token razonable. `kandel config gen-token` genera 43
+// caracteres (256 bits); por debajo de 32 es probablemente escrito a mano.
+const minStrongTokenLen = 32
+
+// warnWeakToken avisa (sin bloquear) si el sync_token parece escrito a mano: es el único control de
+// acceso al hub, así que uno corto es adivinable.
+func warnWeakToken(app *App) {
+	if len(strings.TrimSpace(config.Resolve(config.SyncToken))) < minStrongTokenLen {
+		fmt.Fprintln(app.Err, "⚠️ el sync_token es corto: es el único control de acceso al hub. "+
+			"Genera uno fuerte con `kandel config gen-token` y ponlo igual en todas tus máquinas.")
+	}
+}
+
+// describeToken describe el token sin mostrarlo.
+func describeToken(token string) string {
+	switch {
+	case token == "":
+		return "(sin definir)"
+	case len(token) < minStrongTokenLen:
+		return fmt.Sprintf("definido, %d caracteres (huella %s) ⚠️ débil: usa `kandel config gen-token`", len(token), tokenFingerprint(token))
+	default:
+		return fmt.Sprintf("definido, %d caracteres (huella %s)", len(token), tokenFingerprint(token))
+	}
+}
+
+// tokenFingerprint es una huella corta del token (8 hex de su SHA-256) para comparar entre máquinas
+// que todas usan el MISMO token sin mostrarlo: un token distinto no da error, abre otro espacio vacío
+// en el hub y las máquinas dejan de verse sin aviso.
+func tokenFingerprint(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:4])
+}
+
+// autoSyncLabel describe si los disparadores automáticos están activos.
+func autoSyncLabel() string {
+	if config.AutoSyncEnabled() {
+		return "activo (push al cerrar sesión, pull al iniciar, timer del daemon)"
+	}
+	return "inactivo (solo manual; actívalo con `kandel config set sync_auto true`)"
+}
+
+func orUnset(v string) string {
+	if v == "" {
+		return "(sin definir)"
+	}
+	return v
 }
 
 // runConflicts lista o resuelve los conflictos de edición concurrente. Sin flags lista; --take aplica
