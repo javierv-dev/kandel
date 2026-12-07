@@ -43,6 +43,15 @@ func (q *queueSync) ListPending(_ context.Context, _ string, afterSeq int64, lim
 	}
 	return out, nil
 }
+func (q *queueSync) CountPending(_ context.Context, _ string) (map[domain.SyncEntity]int, error) {
+	out := map[domain.SyncEntity]int{}
+	for _, m := range q.pending {
+		if !q.acked[m.Seq] {
+			out[m.Entity]++
+		}
+	}
+	return out, nil
+}
 func (q *queueSync) Ack(_ context.Context, _ string, seqs []int64) error {
 	for _, s := range seqs {
 		q.acked[s] = true
@@ -102,6 +111,7 @@ type fakeClient struct {
 	pullChanges []ports.Change
 	pullCursor  int64
 	gotCursor   int64 // cursor recibido en el último Pull
+	pingErr     error
 }
 
 func (c *fakeClient) Push(_ context.Context, _, token string, changes []ports.Change) error {
@@ -109,6 +119,7 @@ func (c *fakeClient) Push(_ context.Context, _, token string, changes []ports.Ch
 	c.pushed = append(c.pushed, changes)
 	return nil
 }
+func (c *fakeClient) Ping(context.Context) error { return c.pingErr }
 func (c *fakeClient) Pull(_ context.Context, _, _ string, cursor int64) ([]ports.Change, int64, error) {
 	c.gotCursor = cursor
 	return c.pullChanges, c.pullCursor, nil
@@ -408,6 +419,7 @@ func (c *blockingClient) Push(context.Context, string, string, []ports.Change) e
 	<-c.release
 	return nil
 }
+func (c *blockingClient) Ping(context.Context) error { return nil }
 func (c *blockingClient) Pull(context.Context, string, string, int64) ([]ports.Change, int64, error) {
 	return nil, 0, nil
 }

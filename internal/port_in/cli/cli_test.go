@@ -134,6 +134,8 @@ type fakeSync struct {
 	pulled             bool
 	resolvedID         string
 	resolvedTakeRemote bool
+	lastOpts           service.SyncOptions
+	status             service.SyncStatus
 }
 
 func (f *fakeSync) Push(context.Context) (service.PushResult, error) {
@@ -143,6 +145,21 @@ func (f *fakeSync) Push(context.Context) (service.PushResult, error) {
 func (f *fakeSync) Pull(context.Context) (service.PullResult, error) {
 	f.pulled = true
 	return f.pullResult, nil
+}
+func (f *fakeSync) Sync(ctx context.Context, opts service.SyncOptions) (service.SyncReport, error) {
+	f.lastOpts = opts
+	var rep service.SyncReport
+	if opts.Push || opts.Full {
+		res, _ := f.Push(ctx)
+		rep.Pushed = res.Count
+	}
+	if opts.Pull || opts.Full {
+		rep.Pull, _ = f.Pull(ctx)
+	}
+	return rep, nil
+}
+func (f *fakeSync) Status(context.Context) (service.SyncStatus, error) {
+	return f.status, nil
 }
 func (f *fakeSync) AutoPush(context.Context) (service.PushResult, bool, error) {
 	f.pushed = true
@@ -516,5 +533,74 @@ func TestSeedNoAgentFails(t *testing.T) {
 	dir := writeSeedRepo(t)
 	if err := Dispatch(context.Background(), []string{"seed", "--dir", dir}, app); err == nil {
 		t.Fatal("seed sin agente configurado debe fallar")
+	}
+}
+
+func TestSyncFullPideReposicion(t *testing.T) {
+	t.Setenv("KANDEL_DATA_DIR", t.TempDir())
+	t.Setenv("KANDEL_SYNC_URL", "http://localhost:8766")
+	t.Setenv("KANDEL_SYNC_TOKEN", "tok")
+	app, _, _, _, _ := newTestApp()
+	sync := &fakeSync{}
+	app.Sync = sync
+	if err := Dispatch(context.Background(), []string{"sync", "--full"}, app); err != nil {
+		t.Fatalf("sync --full devolvió error: %v", err)
+	}
+	if !sync.lastOpts.Full {
+		t.Errorf("--full debe pedir la reposición completa: %+v", sync.lastOpts)
+	}
+	if err := Dispatch(context.Background(), []string{"sync", "--full", "--push"}, app); err == nil {
+		t.Error("--full con --push debe rechazarse")
+	}
+}
+
+func TestSyncAvisaTokenDebil(t *testing.T) {
+	t.Setenv("KANDEL_DATA_DIR", t.TempDir())
+	t.Setenv("KANDEL_SYNC_URL", "http://localhost:8766")
+	t.Setenv("KANDEL_SYNC_TOKEN", "cadena1234")
+	app, _, _, _, errBuf := newTestApp()
+	app.Sync = &fakeSync{}
+	if err := Dispatch(context.Background(), []string{"sync"}, app); err != nil {
+		t.Fatalf("un token débil avisa pero no bloquea: %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "gen-token") {
+		t.Errorf("debe sugerir gen-token ante un token corto: %q", errBuf.String())
+	}
+}
+
+func TestSyncStatus(t *testing.T) {
+	t.Setenv("KANDEL_DATA_DIR", t.TempDir())
+	t.Setenv("KANDEL_SYNC_URL", "http://localhost:8766")
+	t.Setenv("KANDEL_SYNC_TOKEN", strings.Repeat("x", 43))
+	app, _, _, out, _ := newTestApp()
+	app.Sync = &fakeSync{status: service.SyncStatus{PendingMemories: 4, Cursor: 0, Conflicts: 1}}
+	if err := Dispatch(context.Background(), []string{"sync", "status"}, app); err != nil {
+		t.Fatalf("sync status devolvió error: %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{"http://localhost:8766", "43 caracteres", "el hub responde", "4 memoria(s)", "nunca se sincronizó", "1 pendiente"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("status debe incluir %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, strings.Repeat("x", 43)) {
+		t.Error("status NO debe mostrar el token")
+	}
+}
+
+func TestIsLoopbackAddr(t *testing.T) {
+	cases := map[string]bool{
+		"127.0.0.1:8766": true,
+		"localhost:8766": true,
+		"[::1]:8766":     true,
+		":8766":          false,
+		"0.0.0.0:8766":   false,
+		"10.0.0.5:8766":  false,
+		"basura":         false,
+	}
+	for addr, want := range cases {
+		if got := isLoopbackAddr(addr); got != want {
+			t.Errorf("isLoopbackAddr(%q) = %v, se esperaba %v", addr, got, want)
+		}
 	}
 }

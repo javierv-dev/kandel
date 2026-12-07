@@ -60,8 +60,15 @@ type MemoryRepo interface {
 	Add(ctx context.Context, o domain.Memory) (int64, error)
 	// Get recupera una memoria por su id local; nil si no existe.
 	Get(ctx context.Context, id int64) (*domain.Memory, error)
-	// GetBySyncID recupera por identidad estable de sync.
+	// GetBySyncID recupera por identidad estable de sync (solo memorias vivas).
 	GetBySyncID(ctx context.Context, syncID string) (*domain.Memory, error)
+	// GetBySyncIDAny recupera por identidad de sync incluyendo las borradas lógicamente (DeletedAt
+	// fijado). Prefiere la fila viva si la hay. La usa el sync para no resucitar lo que se borró aquí.
+	GetBySyncIDAny(ctx context.Context, syncID string) (*domain.Memory, error)
+	// ListForSync recorre todas las memorias con sync_id (vivas y borradas), una por sync_id (la viva
+	// si existe, si no la borrada más reciente), ordenadas por sync_id y a partir de afterSyncID
+	// (exclusivo). Es la fuente del sync completo (`kandel sync --full`).
+	ListForSync(ctx context.Context, afterSyncID string, limit int) ([]domain.Memory, error)
 	// Update reemplaza los campos editables de una memoria y devuelve el estado final.
 	Update(ctx context.Context, id int64, o domain.Memory) (*domain.Memory, error)
 	// SoftDelete marca la memoria como borrada sin quitarla (DeletedAt).

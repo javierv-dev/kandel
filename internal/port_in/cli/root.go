@@ -79,8 +79,11 @@ type ConflictUseCases interface {
 // SyncUseCases es la cara de la sincronización por change-feed contra el hub: subir lo local (Push),
 // bajar lo ajeno (Pull) y gestionar los conflictos de edición concurrente (§6.5).
 type SyncUseCases interface {
-	Push(ctx context.Context) (service.PushResult, error)
-	Pull(ctx context.Context) (service.PullResult, error)
+	// Sync es el sync manual completo (push + pull, con reposición automática en el primer sync o si
+	// el hub perdió su historial). Lo usa `kandel sync`.
+	Sync(ctx context.Context, opts service.SyncOptions) (service.SyncReport, error)
+	// Status reúne el estado local del sync y comprueba que el hub responda (`kandel sync status`).
+	Status(ctx context.Context) (service.SyncStatus, error)
 	// AutoPush/AutoPull son las variantes de los disparos automáticos (timer del daemon + hooks): se
 	// serializan entre sí y se omiten (skipped=true) si ya hay un auto-sync en curso. Viajan en App
 	// porque el daemon HTTP las cablea (endpoints /sync/push y /sync/pull + barrido periódico).

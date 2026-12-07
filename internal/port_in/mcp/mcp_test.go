@@ -668,6 +668,20 @@ func (f *fakeSync) Pull(context.Context) (service.PullResult, error) {
 	f.pulled = true
 	return f.pullResult, nil
 }
+func (f *fakeSync) Sync(ctx context.Context, opts service.SyncOptions) (service.SyncReport, error) {
+	var rep service.SyncReport
+	if opts.Push {
+		res, err := f.Push(ctx)
+		if err != nil {
+			return rep, err
+		}
+		rep.Pushed = res.Count
+	}
+	if opts.Pull {
+		rep.Pull, _ = f.Pull(ctx)
+	}
+	return rep, nil
+}
 func (f *fakeSync) ListConflicts(context.Context) ([]domain.SyncConflict, error) {
 	return f.conflicts, nil
 }

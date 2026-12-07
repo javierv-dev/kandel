@@ -74,6 +74,32 @@ func (r *MemoryRepo) GetBySyncID(ctx context.Context, syncID string) (*domain.Me
 	return r.queryOne(ctx, q, syncID)
 }
 
+// GetBySyncIDAny recupera por identidad de sync incluyendo las borradas lógicamente. Si hay varias
+// filas con el mismo sync_id, prefiere la viva y, entre iguales, la más reciente. (nil, nil) si no hay.
+func (r *MemoryRepo) GetBySyncIDAny(ctx context.Context, syncID string) (*domain.Memory, error) {
+	q := `SELECT ` + memoryColumns + `
+		FROM memories WHERE sync_id = ?
+		ORDER BY (deleted_at IS NOT NULL) ASC, id DESC LIMIT 1`
+	return r.queryOne(ctx, q, syncID)
+}
+
+// ListForSync recorre las memorias con sync_id (vivas y borradas), una por sync_id, en orden de
+// sync_id a partir de afterSyncID (exclusivo). Por cada sync_id elige la fila viva más reciente o, si
+// todas están borradas, la borrada más reciente: es lo que el sync completo debe publicar.
+func (r *MemoryRepo) ListForSync(ctx context.Context, afterSyncID string, limit int) ([]domain.Memory, error) {
+	q := `SELECT ` + memoryColumns + `
+		FROM memories
+		WHERE id IN (
+			SELECT (SELECT x.id FROM memories x WHERE x.sync_id = s.sync_id
+			         ORDER BY (x.deleted_at IS NOT NULL) ASC, x.id DESC LIMIT 1)
+			FROM (SELECT DISTINCT sync_id FROM memories
+			      WHERE sync_id IS NOT NULL AND sync_id <> '' AND sync_id > ?
+			      ORDER BY sync_id LIMIT ?) s
+		)
+		ORDER BY sync_id`
+	return r.queryMany(ctx, q, afterSyncID, normalizeLimit(limit))
+}
+
 // Update reemplaza los campos editables de una memoria y devuelve su estado final. Los
 // timestamps (updated_at) los fija el servicio en la entidad recibida.
 func (r *MemoryRepo) Update(ctx context.Context, id int64, o domain.Memory) (*domain.Memory, error) {

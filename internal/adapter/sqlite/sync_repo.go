@@ -72,6 +72,29 @@ func (r *SyncRepo) ListPending(ctx context.Context, target string, afterSeq int6
 	return out, rows.Err()
 }
 
+// CountPending cuenta las mutaciones sin confirmar de un destino, agrupadas por entidad.
+func (r *SyncRepo) CountPending(ctx context.Context, target string) (map[domain.SyncEntity]int, error) {
+	rows, err := execFromCtx(ctx, r.db).QueryContext(ctx,
+		`SELECT entity, COUNT(*) FROM sync_mutations
+		  WHERE target_key = ? AND acked_at IS NULL GROUP BY entity`, target)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: contar pendientes: %w", err)
+	}
+	defer rows.Close()
+	out := map[domain.SyncEntity]int{}
+	for rows.Next() {
+		var (
+			entity string
+			n      int
+		)
+		if err := rows.Scan(&entity, &n); err != nil {
+			return nil, fmt.Errorf("sqlite: escanear pendientes: %w", err)
+		}
+		out[domain.SyncEntity(entity)] = n
+	}
+	return out, rows.Err()
+}
+
 // Ack confirma como replicadas las mutaciones con los Seq indicados.
 func (r *SyncRepo) Ack(ctx context.Context, target string, seqs []int64) error {
 	if len(seqs) == 0 {
