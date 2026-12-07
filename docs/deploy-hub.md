@@ -46,13 +46,10 @@ Caddy —en la misma máquina— le hablará.
 Copia el binario `kandel` a la VM (compílalo con `CGO_ENABLED=0` para un binario
 estático) y colócalo en `/usr/local/bin/kandel`.
 
-Configura el hub para escuchar **solo en loopback**:
-
-```bash
-sudo -u kandel kandel config set sync_hub_addr 127.0.0.1:8766
-```
-
-Con eso el hub no es accesible directamente desde internet, solo a través de Caddy.
+El hub escucha **solo en loopback** por defecto (`sync_hub_addr = 127.0.0.1:8766`),
+así que no es accesible directamente desde internet, solo a través de Caddy. No
+cambies esa dirección salvo que uses TLS nativo (ver la sección 5b). Si el hub
+arranca escuchando fuera de loopback sin TLS, lo avisa en el log.
 
 > El rate limit por IP del hub está activo por defecto (120 req/min por IP). Se
 > ajusta con `sync_hub_rate` (0 lo desactiva). Detrás de Caddy, el hub identifica
@@ -115,6 +112,25 @@ Caddy obtiene y renueva el certificado de Let's Encrypt solo, termina el TLS en
 `:443` y reenvía en claro a `127.0.0.1:8766` (loopback, en la misma máquina). Pone
 `X-Forwarded-For` con la IP real del cliente, que el rate limit del hub usa.
 
+## 5b. Alternativa sin dominio: TLS nativo (LAN o Tailscale)
+
+Si no tienes un dominio público (p. ej. el hub vive en una PC de tu casa y tus
+máquinas llegan por la LAN o por Tailscale), el hub puede servir HTTPS por sí
+mismo, sin Caddy:
+
+```bash
+kandel config set sync_hub_addr :8766
+kandel config set sync_hub_tls_cert /ruta/cert.pem
+kandel config set sync_hub_tls_key  /ruta/key.pem
+kandel serve --sync-hub           # o con --tls-cert/--tls-key en la línea de comandos
+```
+
+Con Tailscale, `tailscale cert <nombre>.ts.net` emite un certificado válido para el
+nombre de la máquina; los clientes usan `sync_url https://<nombre>.ts.net:8766`.
+Con TLS nativo el rate limit usa la IP real de la conexión (ignora
+`X-Forwarded-For`, que solo se acepta si la petición llega desde loopback, es decir,
+desde un proxy en la misma máquina).
+
 ## 6. Configurar los clientes (tus máquinas)
 
 En cada máquina desde la que sincronizas (laptop, escritorio):
@@ -130,13 +146,25 @@ Genera el token **una vez** con `kandel config gen-token` y copia esa misma cade
 al resto de máquinas. Verifica:
 
 ```bash
+kandel sync status     # conexión con el hub, pendientes, cursor y huella del token
 kandel sync            # debe reportar subidas/bajadas, no un error de conexión
 ```
+
+`kandel sync status` muestra una **huella** del token (8 caracteres) sin revelarlo:
+todas tus máquinas deben mostrar la misma. Un token distinto no da error: abre otro
+espacio vacío en el hub y las máquinas dejan de verse sin aviso.
+
+El **primer** `kandel sync` de cada máquina contra un hub publica **todas** sus
+memorias (no solo las que están en la cola de cambios), así que las memorias
+anteriores a configurar el sync también llegan al hub. Los siguientes syncs solo
+suben lo cambiado.
 
 ---
 
 ## Comprobaciones rápidas
 
+- **Proceso vivo:** `curl https://hub.tudominio.com/healthz` debe responder
+  `{"status":"ok"}` (no pide token).
 - **HTTPS vivo:** `curl -i https://hub.tudominio.com/memory/<token>/changes?since=0`
   con `Authorization: Bearer <token>` debe responder `200` y un JSON de cambios.
 - **Sin token → 401:** la misma URL sin el Bearer correcto debe dar `401`.
@@ -148,5 +176,15 @@ kandel sync            # debe reportar subidas/bajadas, no un error de conexión
 - **Solo se replican memorias.** Sesiones y prompts no viajan al hub (por diseño).
 - El hub arbitra por **LWW** sobre `updated_at`: reenviar filas iguales o más
   viejas no hace daño (idempotente).
+- **Reposición completa:** `kandel sync --full` vuelve a publicar todas las
+  memorias (vivas y borradas) y baja el feed entero desde cero. Úsalo si sospechas
+  que falta algo en el hub o en una máquina; es idempotente.
+- **Si el hub pierde su base** (se borra `hub.db` o se restaura un backup viejo), el
+  primer sync de cada máquina lo detecta ("el hub perdió su historial") y vuelve a
+  publicar todo solo. Haz un `kandel sync` en cada máquina para reponerlo entero.
+- **Backup del hub:** basta con copiar `hub.db` con el servicio detenido
+  (`systemctl stop kandel-hub`); el hub se apaga de forma ordenada con SIGTERM.
+- El pull se sirve **paginado** (500 filas por página): un arranque en frío con
+  miles de memorias no genera respuestas gigantes.
 - El rate limit es **defensa en profundidad**, no la seguridad primaria: esa es la
   entropía del token. No bajes la guardia con tokens débiles por tenerlo activo.
