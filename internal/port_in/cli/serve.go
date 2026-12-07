@@ -6,10 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	nethttp "net/http"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/javierv-dev/kandel/internal/config"
@@ -80,15 +84,22 @@ func (serveCmd) Run(ctx context.Context, args []string, app *App) error {
 	// Por defecto vacío: si no se pasa --addr, se compone desde KANDEL_PORT en 127.0.0.1.
 	addr := fs.String("addr", "", "dirección donde escuchar (por defecto 127.0.0.1:$KANDEL_PORT)")
 	syncHub := fs.Bool("sync-hub", false, "arranca el hub de sincronización en vez de la API local")
+	tlsCert := fs.String("tls-cert", "", "con --sync-hub: certificado TLS (PEM) para servir HTTPS directo (default: sync_hub_tls_cert)")
+	tlsKey := fs.String("tls-key", "", "con --sync-hub: clave privada TLS (PEM) (default: sync_hub_tls_key)")
 	fs.Usage = func() {
-		fmt.Fprintln(app.Err, "uso: kandel serve [--addr 127.0.0.1:8765] [--sync-hub]")
+		fmt.Fprintln(app.Err, "uso: kandel serve [--addr 127.0.0.1:8765]")
+		fmt.Fprintln(app.Err, "     kandel serve --sync-hub [--addr 127.0.0.1:8766] [--tls-cert cert.pem --tls-key key.pem]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *syncHub {
-		return serveHub(ctx, app, strings.TrimSpace(*addr))
+		return serveHub(ctx, app, hubServeOptions{
+			addr:    strings.TrimSpace(*addr),
+			tlsCert: strings.TrimSpace(*tlsCert),
+			tlsKey:  strings.TrimSpace(*tlsKey),
+		})
 	}
 	if strings.TrimSpace(*addr) == "" {
 		*addr = "127.0.0.1:" + resolvePort()
@@ -154,28 +165,107 @@ func (serveCmd) Run(ctx context.Context, args []string, app *App) error {
 	return nil
 }
 
+// hubServeOptions son los ajustes de `serve --sync-hub` que llegan por flag; vacíos caen a config.
+type hubServeOptions struct {
+	addr    string
+	tlsCert string
+	tlsKey  string
+}
+
+// hubShutdownGrace es cuánto se espera a que terminen las peticiones en curso al apagar el hub.
+const hubShutdownGrace = 10 * time.Second
+
 // serveHub arranca el hub de sincronización (servidor del change-feed) en vez de la API local. Es un
 // proceso APARTE del daemon (aunque comparta binario): no corre lógica de dominio, solo guarda filas
-// y arbitra por LWW. Escucha en la dirección dada, o en sync_hub_addr (default :8766) si va vacía.
-func serveHub(ctx context.Context, app *App, addr string) error {
+// y arbitra por LWW. Escucha en la dirección dada, o en sync_hub_addr (default 127.0.0.1:8766).
+//
+// Con certificado y clave TLS sirve HTTPS directo (LAN, Tailscale); sin ellos sirve HTTP y debe ir
+// detrás de un reverse proxy local que termine el TLS (Caddy). Se apaga de forma ordenada con Ctrl+C o
+// SIGTERM (systemd stop): deja terminar las peticiones en curso y cierra la base limpia.
+func serveHub(ctx context.Context, app *App, opts hubServeOptions) error {
 	if app.OpenHub == nil {
 		return errors.New("hub no cableado: esta build no puede hospedar el hub de sync")
 	}
+	addr := opts.addr
 	if addr == "" {
 		addr = strings.TrimSpace(config.Resolve(config.SyncHubAddr))
 	}
+	certFile, keyFile := opts.tlsCert, opts.tlsKey
+	if certFile == "" {
+		certFile = strings.TrimSpace(config.Resolve(config.SyncHubTLSCert))
+	}
+	if keyFile == "" {
+		keyFile = strings.TrimSpace(config.Resolve(config.SyncHubTLSKey))
+	}
+	if (certFile == "") != (keyFile == "") {
+		return errors.New("TLS del hub incompleto: define el certificado Y la clave (--tls-cert y --tls-key, " +
+			"o sync_hub_tls_cert y sync_hub_tls_key), o ninguno de los dos")
+	}
+	useTLS := certFile != ""
+	if !useTLS && !isLoopbackAddr(addr) {
+		fmt.Fprintf(app.Err, "⚠️ el hub escucha en %s SIN TLS: el sync_token viajaría en claro. Ponlo detrás de un "+
+			"reverse proxy con HTTPS (y escucha en 127.0.0.1) o usa --tls-cert/--tls-key. Los clientes kandel "+
+			"rechazan http:// fuera de localhost.\n", addr)
+	}
+
 	store, closeStore, err := app.OpenHub(ctx)
 	if err != nil {
 		return fmt.Errorf("abrir el almacén del hub: %w", err)
 	}
 	defer closeStore()
 
-	srv := &nethttp.Server{Addr: addr, Handler: hub.Handler(store, hubRateLimit())}
-	fmt.Fprintf(app.Out, "kandel hub de sync escuchando en http://%s\n", addr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, nethttp.ErrServerClosed) {
-		return err
+	srv := &nethttp.Server{
+		Addr:    addr,
+		Handler: hub.Handler(store, hubRateLimit()),
+		// Timeouts: sin ellos un cliente lento (o malicioso) retiene conexiones para siempre.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
 	}
-	return nil
+
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	errCh := make(chan error, 1)
+	go func() {
+		if useTLS {
+			fmt.Fprintf(app.Out, "kandel hub de sync escuchando en https://%s\n", addr)
+			errCh <- srv.ListenAndServeTLS(certFile, keyFile)
+			return
+		}
+		fmt.Fprintf(app.Out, "kandel hub de sync escuchando en http://%s\n", addr)
+		errCh <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, nethttp.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-sigCtx.Done():
+		fmt.Fprintln(app.Out, "apagando el hub de sync…")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), hubShutdownGrace)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("apagar el hub: %w", err)
+		}
+		return nil
+	}
+}
+
+// isLoopbackAddr indica si una dirección de escucha host:puerto queda solo en loopback. Un host vacío
+// (":8766") escucha en todas las interfaces, así que NO es loopback.
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // resolveBackfillInterval devuelve el intervalo del barrido de backfill: KANDEL_BACKFILL_INTERVAL

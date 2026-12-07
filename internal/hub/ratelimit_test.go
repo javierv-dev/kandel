@@ -14,8 +14,8 @@ type memStore struct{}
 func newMemStore() *memStore { return &memStore{} }
 
 func (*memStore) Apply(context.Context, string, string, []Change) error { return nil }
-func (*memStore) Since(_ context.Context, _, _ string, cursor int64) ([]Change, int64, error) {
-	return nil, cursor, nil
+func (*memStore) Since(_ context.Context, _, _ string, cursor int64, _ int) (Page, error) {
+	return Page{Cursor: cursor}, nil
 }
 
 func TestRateLimiterBurstThenRefill(t *testing.T) {
@@ -61,6 +61,10 @@ func TestClientIP(t *testing.T) {
 		{"x-forwarded-for primer salto", "127.0.0.1:80", "198.51.100.9, 10.0.0.1", "", "198.51.100.9"},
 		{"x-real-ip", "127.0.0.1:80", "", "198.51.100.22", "198.51.100.22"},
 		{"xff gana a x-real-ip", "127.0.0.1:80", "198.51.100.9", "10.0.0.1", "198.51.100.9"},
+		{"proxy ipv6 loopback", "[::1]:80", "198.51.100.9", "", "198.51.100.9"},
+		// Expuesto directo (no loopback): las cabeceras son falsificables y se ignoran.
+		{"xff ignorado sin proxy local", "203.0.113.7:5555", "198.51.100.9", "", "203.0.113.7"},
+		{"x-real-ip ignorado sin proxy local", "203.0.113.7:5555", "", "198.51.100.22", "203.0.113.7"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

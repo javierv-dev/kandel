@@ -15,13 +15,20 @@ const maxBuckets = 10000
 // bucketTTL es el tiempo sin actividad tras el cual un bucket se considera inactivo y se puede barrer.
 const bucketTTL = 10 * time.Minute
 
-// clientIP extrae la IP del cliente para el rate limit. Detrás de un reverse proxy de confianza en la
-// misma máquina (Caddy/Nginx, como recomienda docs/deploy-hub.md) el RemoteAddr es el proxy; por eso se
-// prefiere el primer salto de X-Forwarded-For y luego X-Real-IP, y solo si no hay proxy se cae a
-// RemoteAddr. Supone que el proxy es de confianza: el hub escucha en loopback y solo el proxy le habla.
-// Si el hub se expusiera directo a internet, estas cabeceras serían falsificables y el límite por IP
-// perdería garantía (razón de más para no exponer el hub en claro).
+// clientIP extrae la IP del cliente para el rate limit. Detrás de un reverse proxy en la misma máquina
+// (Caddy/Nginx, como recomienda docs/deploy-hub.md) el RemoteAddr es el proxy (loopback); solo en ese
+// caso se confía en el primer salto de X-Forwarded-For y luego en X-Real-IP. Si la petición llega de
+// una IP que NO es loopback, el hub está expuesto directo (p. ej. con TLS propio en una LAN o Tailscale)
+// y esas cabeceras serían falsificables: cualquiera rotaría un X-Forwarded-For distinto en cada
+// petición y esquivaría el límite. Ahí manda el RemoteAddr.
 func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if !isLoopbackIP(host) {
+		return host
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		if i := strings.IndexByte(xff, ','); i >= 0 {
 			return strings.TrimSpace(xff[:i])
@@ -31,11 +38,13 @@ func clientIP(r *http.Request) string {
 	if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); xr != "" {
 		return xr
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
 	return host
+}
+
+// isLoopbackIP indica si host es una IP de loopback (127.0.0.0/8 o ::1).
+func isLoopbackIP(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // rateLimiter es un token-bucket por IP en memoria. Reparte `rate` tokens por segundo con un tope de

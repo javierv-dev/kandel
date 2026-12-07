@@ -87,8 +87,17 @@ var (
 		Doc: "token de auth/namespace del hub (secreto de alta entropía; usa `kandel config gen-token`); vacío = sync deshabilitado"}
 	// SyncHubAddr es la dirección donde escucha el hub (solo la máquina que lo hospeda: `serve
 	// --sync-hub`). Distinta del daemon (Port, 8765) para poder correr ambos en la misma máquina.
-	SyncHubAddr = Key{File: "sync_hub_addr", Env: "KANDEL_SYNC_HUB_ADDR", Default: ":8766",
-		Doc: "dirección de escucha del hub de sync (host:puerto); solo para `serve --sync-hub`"}
+	// El default es loopback: sin TLS propio, el hub solo debe hablar con un reverse proxy local (Caddy)
+	// que termine el HTTPS. Para exponerlo directo hay que fijar TLS (sync_hub_tls_cert/key) y una
+	// dirección pública (p. ej. ":8766").
+	SyncHubAddr = Key{File: "sync_hub_addr", Env: "KANDEL_SYNC_HUB_ADDR", Default: "127.0.0.1:8766",
+		Doc: "dirección de escucha del hub de sync (host:puerto); default solo loopback; solo para `serve --sync-hub`"}
+	// SyncHubTLSCert y SyncHubTLSKey activan HTTPS nativo en el hub (sin reverse proxy): útil en una LAN
+	// o en Tailscale, donde no hay un dominio público para Caddy. Deben fijarse ambos o ninguno.
+	SyncHubTLSCert = Key{File: "sync_hub_tls_cert", Env: "KANDEL_SYNC_HUB_TLS_CERT", Default: "",
+		Doc: "ruta al certificado TLS (PEM) para que el hub sirva HTTPS directo; vacío = HTTP (detrás de proxy); solo `serve --sync-hub`"}
+	SyncHubTLSKey = Key{File: "sync_hub_tls_key", Env: "KANDEL_SYNC_HUB_TLS_KEY", Default: "",
+		Doc: "ruta a la clave privada TLS (PEM) del hub; va junto con sync_hub_tls_cert; solo `serve --sync-hub`"}
 	// SyncHubRate es el límite de peticiones por minuto y por IP del hub (rate limit, defensa en
 	// profundidad contra fuerza bruta sobre el token). "0" lo desactiva. Solo para `serve --sync-hub`.
 	SyncHubRate = Key{File: "sync_hub_rate", Env: "KANDEL_SYNC_HUB_RATE", Default: "120",
@@ -160,7 +169,7 @@ var (
 
 // Keys es el registro completo, en orden de aparición en el archivo generado.
 var Keys = []Key{
-	AgentCLI, JudgeModel, SeedModel, OllamaHost, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncAuto, SyncInterval, LogDir,
+	AgentCLI, JudgeModel, SeedModel, OllamaHost, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncAuto, SyncInterval, LogDir,
 	ConflictCutoff, ConflictTopK, ConflictFactualCutoff, ConflictTitleCutoff, ConflictMaxAttempts, NormativeThreshold, RelevanceThreshold, RelevanceLimit, ContextJournalOpen, BackfillInterval, UpdateCheck, MaintenanceInterval, InstalledAgents, ProjectMismatchWarn,
 }
 
