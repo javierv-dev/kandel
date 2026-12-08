@@ -346,7 +346,10 @@ func openForMode(ctx context.Context, path, modo string) (*DB, error) {
 		return Open(ctx, path)
 	}
 	dsn := "file:" + filepath.ToSlash(path) +
-		"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)" +
+		// Sin _txlock=immediate el BEGIN diferido puede fallar con SQLITE_BUSY al promover la
+		// lectura a escritura, ignorando busy_timeout (ver db.go): el control debe llevarlo.
+		"&_txlock=immediate"
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("abrir %q por DSN: %w", path, err)
