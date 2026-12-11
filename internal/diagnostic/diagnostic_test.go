@@ -73,6 +73,19 @@ func TestEmbedderCheckDownIsWarning(t *testing.T) {
 	}
 }
 
+// Con un proveedor remoto, sugerir arrancar Ollama despista: hay que mirar URL, clave y modelo.
+func TestEmbedderCheckNextStepDependsOnProvider(t *testing.T) {
+	down := fakeEmbedder{failWith: errors.New("401")}
+	ollama := EmbedderCheck{Embedder: down}.Run(context.Background())
+	if !strings.Contains(ollama[0].NextStep, "Ollama") {
+		t.Errorf("con ollama debe sugerir revisar Ollama: %q", ollama[0].NextStep)
+	}
+	remote := EmbedderCheck{Embedder: down, Provider: "openai"}.Run(context.Background())
+	if !strings.Contains(remote[0].NextStep, "embed_api_key") || strings.Contains(remote[0].NextStep, "Ollama") {
+		t.Errorf("con openai debe sugerir revisar URL/clave/modelo: %q", remote[0].NextStep)
+	}
+}
+
 func TestEmbedderCheckNilIsWarning(t *testing.T) {
 	f := EmbedderCheck{Embedder: nil}.Run(context.Background())
 	if len(f) != 1 || f[0].Severity != SeverityWarning {

@@ -54,13 +54,24 @@ var (
 	// OllamaHost es el host del servidor Ollama (embebedor).
 	OllamaHost = Key{File: "ollama_host", Env: "KANDEL_OLLAMA_HOST", Default: "http://127.0.0.1:11434",
 		Doc: "host del servidor Ollama (embebedor)"}
+	// EmbedProvider elige el embebedor: "ollama" (local, default) u "openai" (cualquier proveedor
+	// con el endpoint /embeddings de OpenAI: Cloudflare Workers AI, TokenRouter, OpenAI...).
+	EmbedProvider = Key{File: "embed_provider", Env: "KANDEL_EMBED_PROVIDER", Default: ProviderOllama,
+		Doc: "proveedor de embeddings: ollama (local) u openai (API compatible con OpenAI; requiere embed_base_url y embed_model)"}
+	// EmbedBaseURL es la raíz de la API del proveedor openai, sin /embeddings. Solo con embed_provider=openai.
+	EmbedBaseURL = Key{File: "embed_base_url", Env: "KANDEL_EMBED_BASE_URL", Default: "",
+		Doc: "URL base del proveedor openai, sin /embeddings (https:// en remoto; p. ej. https://api.cloudflare.com/client/v4/accounts/<id>/ai/v1)"}
+	// EmbedAPIKey es la clave del proveedor openai (va como Bearer). Es un secreto: mejor por
+	// variable de entorno o en el archivo de config, nunca en el repo.
+	EmbedAPIKey = Key{File: "embed_api_key", Env: "KANDEL_EMBED_API_KEY", Default: "",
+		Doc: "clave (Bearer) del proveedor openai; secreto; vacío = sin autenticación (solo servidores locales)"}
 	// EmbedModel es el modelo de embeddings. Es contrato de datos: cambiarlo obliga a re-embedding total.
 	EmbedModel = Key{File: "embed_model", Env: "KANDEL_EMBED_MODEL", Default: "qwen3-embedding:0.6b",
-		Doc: "modelo de embeddings (cambiarlo obliga a re-embedding total)"}
+		Doc: "modelo de embeddings (cambiarlo obliga a re-embedding total); con openai usa el nombre del proveedor (p. ej. @cf/qwen/qwen3-embedding-0.6b)"}
 	// EmbedDimensions es la dimensión del vector; vacío deja el default del embebedor (1024 para
-	// qwen3-embedding:0.6b).
+	// qwen3-embedding:0.6b). Con el proveedor openai, si se fija, se envía en el campo `dimensions`.
 	EmbedDimensions = Key{File: "embed_dimensions", Env: "KANDEL_EMBED_DIMENSIONS", Default: "",
-		Doc: "dimensión del vector; vacío = default del embebedor (1024 para qwen3-embedding:0.6b)"}
+		Doc: "dimensión del vector; vacío = default del embebedor (1024 para qwen3-embedding:0.6b); con openai se pide al proveedor (solo modelos Matryoshka)"}
 	// EmbedNumCtx limita el contexto (options.num_ctx) con el que Ollama carga el embebedor. Sin
 	// límite, el modelo carga con su contexto máximo y el KV cache multiplica la huella en memoria
 	// (qwen3-embedding: ~6.3 GB a 32K vs ~1.5 GB a 4096). 4096 tokens cubre con holgura la memoria
@@ -169,7 +180,7 @@ var (
 
 // Keys es el registro completo, en orden de aparición en el archivo generado.
 var Keys = []Key{
-	AgentCLI, JudgeModel, SeedModel, OllamaHost, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncAuto, SyncInterval, LogDir,
+	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncAuto, SyncInterval, LogDir,
 	ConflictCutoff, ConflictTopK, ConflictFactualCutoff, ConflictTitleCutoff, ConflictMaxAttempts, NormativeThreshold, RelevanceThreshold, RelevanceLimit, ContextJournalOpen, BackfillInterval, UpdateCheck, MaintenanceInterval, InstalledAgents, ProjectMismatchWarn,
 }
 
@@ -260,17 +271,46 @@ func SyncConfigured() bool {
 // Solo se permite HTTP plano en direcciones loopback (localhost, 127.0.0.1, ::1) para evitar
 // filtrar el sync_token en texto plano.
 func ValidateSyncURL(raw string) error {
+	return validateSecureURL("de sync", SyncURL.File, raw)
+}
+
+// Proveedores de embeddings reconocidos por embed_provider.
+const (
+	ProviderOllama = "ollama"
+	ProviderOpenAI = "openai"
+)
+
+// ValidateEmbedProvider verifica que embed_provider sea un proveedor conocido.
+func ValidateEmbedProvider(raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ProviderOllama, ProviderOpenAI:
+		return nil
+	default:
+		return fmt.Errorf("embed_provider desconocido %q: usa %s u %s", raw, ProviderOllama, ProviderOpenAI)
+	}
+}
+
+// ValidateEmbedBaseURL verifica la URL del proveedor de embeddings openai con la misma regla que
+// sync_url: HTTPS en hosts remotos, para no mandar embed_api_key en texto plano.
+func ValidateEmbedBaseURL(raw string) error {
+	return validateSecureURL("del proveedor de embeddings", EmbedBaseURL.File, raw)
+}
+
+// validateSecureURL exige https:// salvo en direcciones loopback (localhost, 127.0.0.1, ::1),
+// donde se permite http:// porque el tráfico no sale de la máquina. what describe la URL en los
+// mensajes y key es la clave de config que la contiene.
+func validateSecureURL(what, key, raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return fmt.Errorf("url de sync vacía")
+		return fmt.Errorf("url %s vacía", what)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("url de sync inválida %q: %w", raw, err)
+		return fmt.Errorf("url %s inválida %q: %w", what, raw, err)
 	}
 	host := u.Hostname()
 	if host == "" {
-		return fmt.Errorf("url de sync sin host %q", raw)
+		return fmt.Errorf("url %s sin host %q", what, raw)
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -282,9 +322,9 @@ func ValidateSyncURL(raw string) error {
 		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 			return nil
 		}
-		return fmt.Errorf("sync_url insegura %q: usa https:// para hosts remotos (http:// solo se permite en localhost/127.0.0.1/::1)", raw)
+		return fmt.Errorf("%s insegura %q: usa https:// para hosts remotos (http:// solo se permite en localhost/127.0.0.1/::1)", key, raw)
 	default:
-		return fmt.Errorf("esquema inválido en sync_url %q: usa https:// (o http:// en localhost)", raw)
+		return fmt.Errorf("esquema inválido en %s %q: usa https:// (o http:// en localhost)", key, raw)
 	}
 }
 

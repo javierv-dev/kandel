@@ -20,6 +20,9 @@ type EmbedderProbe interface {
 // funcionando: por eso es warning, no error.
 type EmbedderCheck struct {
 	Embedder EmbedderProbe
+	// Provider es el valor de embed_provider; decide qué sugerir cuando el embebedor no responde.
+	// Vacío se trata como ollama.
+	Provider string
 }
 
 // Name identifica el chequeo.
@@ -39,7 +42,7 @@ func (c EmbedderCheck) Run(ctx context.Context) []Finding {
 			Check:    c.Name(),
 			Severity: SeverityWarning,
 			Message:  fmt.Sprintf("el embebedor (%s) no responde: %s", c.Embedder.Model(), err),
-			NextStep: "verifica que Ollama esté corriendo y el modelo descargado (ollama pull <modelo>); las lecturas directas siguen funcionando",
+			NextStep: c.nextStep(),
 		}}
 	}
 	return []Finding{{
@@ -47,6 +50,17 @@ func (c EmbedderCheck) Run(ctx context.Context) []Finding {
 		Severity: SeverityInfo,
 		Message:  fmt.Sprintf("el embebedor (%s) responde correctamente", c.Embedder.Model()),
 	}}
+}
+
+// nextStep sugiere qué revisar según el proveedor: con Ollama el fallo típico es que el servidor
+// no corre o falta el modelo; con un proveedor remoto, la URL, la clave o el nombre del modelo.
+func (c EmbedderCheck) nextStep() string {
+	switch strings.ToLower(strings.TrimSpace(c.Provider)) {
+	case "", "ollama":
+		return "verifica que Ollama esté corriendo y el modelo descargado (ollama pull <modelo>); las lecturas directas siguen funcionando"
+	default:
+		return "revisa embed_base_url, embed_api_key y embed_model (`kandel config list`); las lecturas directas siguen funcionando"
+	}
 }
 
 // InstalledAssetsProbe reporta la versión de los assets del agente ya instalados (skill/hooks/MCP).

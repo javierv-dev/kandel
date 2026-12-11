@@ -58,6 +58,16 @@ func (configCmd) Run(_ context.Context, args []string, app *App) error {
 				return err
 			}
 		}
+		if k.File == config.EmbedBaseURL.File && args[2] != "" {
+			if err := config.ValidateEmbedBaseURL(args[2]); err != nil {
+				return err
+			}
+		}
+		if k.File == config.EmbedProvider.File && args[2] != "" {
+			if err := config.ValidateEmbedProvider(args[2]); err != nil {
+				return err
+			}
+		}
 		dir, err := config.DefaultDir()
 		if err != nil {
 			return err
@@ -68,7 +78,7 @@ func (configCmd) Run(_ context.Context, args []string, app *App) error {
 		if k.File == config.AgentCLI.File || k.File == config.JudgeModel.File {
 			_ = config.ClearJudgeAlert(dir)
 		}
-		fmt.Fprintf(app.Out, "%s = %s\n", k.File, args[2])
+		fmt.Fprintf(app.Out, "%s = %s\n", k.File, displayValue(k, args[2]))
 		return nil
 	case "gen-token":
 		return configGenToken(args[1:], app)
@@ -122,8 +132,23 @@ func configList(app *App) error {
 		value, source := config.ResolveWithSource(k)
 		if value == "" {
 			value = "(vacío)"
+		} else {
+			value = displayValue(k, value)
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\n", k.File, value, source)
 	}
 	return w.Flush()
+}
+
+// displayValue oculta las credenciales de terceros al mostrarlas. `kandel config list` lo corren
+// también los agentes, y una clave de API que aparece en su salida acaba en el transcript.
+// `kandel config get` sigue devolviendo el valor real, para quien lo pida a propósito.
+func displayValue(k config.Key, value string) string {
+	if k.File != config.EmbedAPIKey.File || value == "" {
+		return value
+	}
+	if len(value) <= 8 {
+		return "****"
+	}
+	return value[:4] + "****" + value[len(value)-2:]
 }
