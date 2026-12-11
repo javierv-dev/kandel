@@ -25,6 +25,7 @@ import (
 	"github.com/javierv-dev/kandel/internal/diagnostic"
 	"github.com/javierv-dev/kandel/internal/hub"
 	"github.com/javierv-dev/kandel/internal/port_in/cli"
+	"github.com/javierv-dev/kandel/internal/ports"
 	"github.com/javierv-dev/kandel/internal/service"
 	"github.com/javierv-dev/kandel/internal/setup"
 )
@@ -110,13 +111,7 @@ func run(args []string) error {
 	titleVectorIndex := sqlite.NewTitleVectorIndex(db)
 	uow := sqlite.NewUnitOfWork(db)
 	agentRunner := llm.LiveFromEnv()
-	embedder := embedding.NewOllama(
-		config.Resolve(config.OllamaHost),
-		config.Resolve(config.EmbedModel),
-		embedDimensions(),
-		embedding.WithKeepAlive(config.Resolve(config.EmbedKeepAlive)),
-		embedding.WithNumCtx(config.Resolve(config.EmbedNumCtx)),
-	)
+	embedder := newEmbedder()
 
 	// Casos de uso (service/).
 	memoryService := service.NewMemoryService(memoryRepo, syncRepo, uow, clk, embedder, vectorIndex,
@@ -156,7 +151,7 @@ func run(args []string) error {
 	updateChecker := release.NewChecker()
 	doctor := diagnostic.NewRunner(
 		sqlite.NewDatabaseCheck(db),
-		diagnostic.EmbedderCheck{Embedder: embedder},
+		diagnostic.EmbedderCheck{Embedder: embedder, Provider: config.Resolve(config.EmbedProvider)},
 		diagnostic.PendingEmbeddingsCheck{Vectors: vectorIndex, TitleVectors: titleVectorIndex, Model: embedder.Model()},
 		diagnostic.InstalledAssetsCheck{Running: version, Probe: installedAssetsProbe{}},
 		diagnostic.LatestReleaseCheck{Running: version, Checker: updateChecker},
@@ -323,6 +318,37 @@ func contextJournalOpen() int {
 		return 0
 	}
 	return n
+}
+
+// newEmbedder construye el embebedor según embed_provider. Una config inválida (proveedor
+// desconocido, URL insegura, falta el modelo) NO aborta el arranque: kandel corre en cada hook del
+// agente y fallar ahí rompería todas las sesiones. Se devuelve un embebedor inutilizable que
+// lleva el motivo; las memorias se guardan sin vector y `kandel doctor` muestra qué corregir.
+func newEmbedder() ports.Embedder {
+	model := config.Resolve(config.EmbedModel)
+	provider := strings.ToLower(strings.TrimSpace(config.Resolve(config.EmbedProvider)))
+	switch provider {
+	case "", config.ProviderOllama:
+		return embedding.NewOllama(
+			config.Resolve(config.OllamaHost),
+			model,
+			embedDimensions(),
+			embedding.WithKeepAlive(config.Resolve(config.EmbedKeepAlive)),
+			embedding.WithNumCtx(config.Resolve(config.EmbedNumCtx)),
+		)
+	case config.ProviderOpenAI:
+		baseURL := config.Resolve(config.EmbedBaseURL)
+		if err := config.ValidateEmbedBaseURL(baseURL); err != nil {
+			return embedding.NewUnavailable(model, err)
+		}
+		emb, err := embedding.NewOpenAI(baseURL, config.Resolve(config.EmbedAPIKey), model, embedDimensions())
+		if err != nil {
+			return embedding.NewUnavailable(model, err)
+		}
+		return emb
+	default:
+		return embedding.NewUnavailable(model, config.ValidateEmbedProvider(provider))
+	}
 }
 
 // embedDimensions lee la dimensión del vector de KANDEL_EMBED_DIMENSIONS; 0 deja que el

@@ -174,12 +174,14 @@ func (o *Ollama) EmbedQuery(ctx context.Context, query string) ([]float32, error
 }
 
 // wantsQueryInstruct indica si el modelo pertenece a la familia qwen3-embedding, la única que
-// hoy pide instrucción en la consulta. Se compara por prefijo del nombre para cubrir todas sus
-// variantes de tamaño y etiqueta ("qwen3-embedding:0.6b", "qwen3-embedding:4b", ":latest").
+// hoy pide instrucción en la consulta. Se busca el nombre de la familia dentro del modelo, no solo
+// como prefijo, para cubrir sus variantes de tamaño y etiqueta en Ollama ("qwen3-embedding:0.6b",
+// ":latest") y los nombres con espacio de nombres de los proveedores remotos
+// ("@cf/qwen/qwen3-embedding-0.6b", "qwen/qwen3-embedding-8b").
 // Cualquier otro modelo se trata como simétrico: ante uno desconocido, no envolver es la opción
 // segura, porque una instrucción que el modelo no espera es texto parásito dentro de la consulta.
 func wantsQueryInstruct(model string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "qwen3-embedding")
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "qwen3-embedding")
 }
 
 // EmbedBatch convierte varios textos en sus vectores en una sola llamada a Ollama, preservando el

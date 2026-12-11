@@ -347,10 +347,12 @@ func TestOllamaEmbedQueryLeavesSymmetricModelsAlone(t *testing.T) {
 	}
 }
 
-// La detección es por prefijo del nombre, para cubrir las variantes de tamaño y etiqueta.
+// La detección busca la familia en el nombre, para cubrir las variantes de tamaño y etiqueta de
+// Ollama y los nombres con espacio de nombres de los proveedores remotos.
 func TestWantsQueryInstruct(t *testing.T) {
 	quiere := []string{"qwen3-embedding:0.6b", "qwen3-embedding:4b", "qwen3-embedding:latest",
-		"QWEN3-EMBEDDING:0.6B", "  qwen3-embedding:8b  "}
+		"QWEN3-EMBEDDING:0.6B", "  qwen3-embedding:8b  ", "@cf/qwen/qwen3-embedding-0.6b",
+		"qwen/qwen3-embedding-8b"}
 	for _, m := range quiere {
 		if !wantsQueryInstruct(m) {
 			t.Errorf("%q debería querer instrucción", m)

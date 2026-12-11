@@ -288,3 +288,37 @@ func TestValidateSyncURL(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateEmbedBaseURL(t *testing.T) {
+	ok := []string{
+		"https://api.cloudflare.com/client/v4/accounts/abc/ai/v1",
+		"http://localhost:8080/v1",
+		"http://127.0.0.1:11434/v1",
+	}
+	for _, u := range ok {
+		if err := ValidateEmbedBaseURL(u); err != nil {
+			t.Errorf("%q debería ser válida: %v", u, err)
+		}
+	}
+	bad := []string{"", "http://api.ejemplo.com/v1", "ftp://x/v1", "https://"}
+	for _, u := range bad {
+		err := ValidateEmbedBaseURL(u)
+		if err == nil {
+			t.Errorf("%q debería rechazarse", u)
+		}
+	}
+	if err := ValidateEmbedBaseURL("http://api.ejemplo.com/v1"); err == nil || !strings.Contains(err.Error(), "embed_base_url") {
+		t.Errorf("el error debe nombrar la clave: %v", err)
+	}
+}
+
+func TestValidateEmbedProvider(t *testing.T) {
+	for _, p := range []string{"ollama", "openai", " OpenAI "} {
+		if err := ValidateEmbedProvider(p); err != nil {
+			t.Errorf("%q debería aceptarse: %v", p, err)
+		}
+	}
+	if err := ValidateEmbedProvider("cloudflare"); err == nil {
+		t.Error("un proveedor desconocido debería rechazarse")
+	}
+}
