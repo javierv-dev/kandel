@@ -99,8 +99,7 @@ func (p piAgent) Install(home, version string, out io.Writer) error {
 
 	fmt.Fprintln(out, "\nListo. Reinicia Pi Agent (o ejecuta /reload) para que tome la configuración.")
 	fmt.Fprintln(out, "Las memorias se comparten con los demás agentes de este proyecto (Claude Code, Antigravity).")
-	fmt.Fprintln(out, "Requisito: Ollama corriendo con el modelo de embeddings (por defecto qwen3-embedding:0.6b).")
-	fmt.Fprintln(out, "  Si falta: ollama pull qwen3-embedding:0.6b")
+	printEmbedderRequirement(out)
 	return nil
 }
 
