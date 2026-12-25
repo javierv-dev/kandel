@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -317,4 +318,45 @@ func TestSyncStatusModoYPublicado(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSyncSweepSincronizaYSigueTrasUnError: el timer sube y baja, y un hub apagado no lo detiene.
+func TestSyncSweepSincronizaYSigueTrasUnError(t *testing.T) {
+	f := &sweepSync{calls: make(chan struct{}, 8)}
+	f.autoErr = errors.New("hub apagado")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runSyncSweep(ctx, &App{Sync: f}, time.Millisecond)
+	}()
+	for range 2 {
+		select {
+		case <-f.calls:
+		case <-time.After(5 * time.Second):
+			t.Fatal("el barrido debía seguir intentando tras el error")
+		}
+	}
+	cancel()
+	<-done
+
+	f.autoErr = nil
+	syncTick(context.Background(), &App{Sync: f})
+	if !f.pushed || !f.pulled {
+		t.Errorf("cada pasada debe subir y bajar: subió=%v bajó=%v", f.pushed, f.pulled)
+	}
+}
+
+// sweepSync avisa de cada sincronización automática.
+type sweepSync struct {
+	fakeSync
+	calls chan struct{}
+}
+
+func (s *sweepSync) AutoSync(ctx context.Context) (service.SyncReport, bool, error) {
+	select {
+	case s.calls <- struct{}{}:
+	default:
+	}
+	return s.fakeSync.AutoSync(ctx)
 }

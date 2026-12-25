@@ -316,9 +316,8 @@ func (s *SyncService) Pull(ctx context.Context) (PullResult, error) {
 }
 
 // AutoPush corre Push bajo el guard de exclusión de los disparos automáticos: si ya hay un auto-sync
-// (push o pull) en curso, lo omite y devuelve skipped=true en vez de encolarse. Lo usan el timer del
-// daemon y el disparo del Stop hook, donde solapar syncs no aporta (la cola es la verdad; el siguiente
-// tick reintenta). El resultado sin pendientes es un no-op barato.
+// (push o pull) en curso, lo omite y devuelve skipped=true en vez de encolarse. Lo usa el disparo del
+// Stop hook, donde solapar syncs no aporta (la cola es la verdad; el siguiente disparo reintenta). El resultado sin pendientes es un no-op barato.
 func (s *SyncService) AutoPush(ctx context.Context) (res PushResult, skipped bool, err error) {
 	if !s.autoMu.TryLock() {
 		return PushResult{}, true, nil
@@ -338,6 +337,18 @@ func (s *SyncService) AutoPull(ctx context.Context) (res PullResult, skipped boo
 	defer s.autoMu.Unlock()
 	rep, err := s.pullAndPublish(ctx, "")
 	return rep.Pull, false, err
+}
+
+// AutoSync es el Sync completo bajo el mismo guard: sube la cola, baja lo ajeno y publica todo si a este
+// hub le falta algo. Lo usa el timer del daemon. Consulta al hub aunque la cola esté vacía: así recibe lo
+// de las otras máquinas y nota un hub reiniciado sin esperar a que se abra una sesión.
+func (s *SyncService) AutoSync(ctx context.Context) (rep SyncReport, skipped bool, err error) {
+	if !s.autoMu.TryLock() {
+		return SyncReport{}, true, nil
+	}
+	defer s.autoMu.Unlock()
+	rep, err = s.Sync(ctx, SyncOptions{Push: true, Pull: true})
+	return rep, false, err
 }
 
 // pullAndPublish baja lo ajeno y, si a este hub le faltan memorias de esta máquina (o forced trae un

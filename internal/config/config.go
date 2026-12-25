@@ -118,14 +118,14 @@ var (
 	SyncHubMode = Key{File: "sync_hub_mode", Env: "KANDEL_SYNC_HUB_MODE", Default: HubModeBackup,
 		Doc: "modo del hub: backup (guarda en hub.db) o relay (solo en RAM, se vacía al apagarlo); solo `serve --sync-hub`"}
 	// SyncAuto habilita los disparadores automáticos de sync (push al cerrar la sesión, pull al
-	// iniciarla y push periódico del daemon). Opt-in a propósito: red en cada sesión no es para todos.
+	// iniciarla y sincronización periódica del daemon). Opt-in a propósito: red en cada sesión no es para todos.
 	// Vacío/false = solo los caminos manuales (CLI/MCP). Requiere además SyncURL + SyncToken.
 	SyncAuto = Key{File: "sync_auto", Env: "KANDEL_SYNC_AUTO", Default: "",
 		Doc: "disparadores automáticos de sync (push al cerrar, pull al iniciar, timer); 'true' los activa; vacío = solo manual"}
-	// SyncInterval es cada cuánto el daemon hace el push periódico (red de seguridad si el Stop hook no
+	// SyncInterval es cada cuánto sincroniza el daemon (sube y baja; red de seguridad si el Stop hook no
 	// dispara). Solo activo con SyncAuto. Vacío = default (5m); "0" desactiva el timer.
 	SyncInterval = Key{File: "sync_interval", Env: "KANDEL_SYNC_INTERVAL", Default: "",
-		Doc: "intervalo del push periódico del daemon (p. ej. 5m); vacío = default (5m); 0 desactiva"}
+		Doc: "intervalo de la sincronización periódica del daemon (p. ej. 5m); vacío = default (5m); 0 desactiva"}
 	// LogDir es el directorio de logs; vacío = ~/.kandel/logs.
 	LogDir = Key{File: "log_dir", Env: "KANDEL_LOG_DIR", Default: "",
 		Doc: "directorio de logs; vacío = ~/.kandel/logs"}

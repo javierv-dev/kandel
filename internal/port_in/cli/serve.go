@@ -25,7 +25,7 @@ import (
 // con Ollama caído) y las reembebe. config lo sobreescribe (backfill_interval); "0" lo desactiva.
 const defaultBackfillInterval = 2 * time.Minute
 
-// defaultSyncInterval es cada cuánto el daemon hace el push periódico (red de seguridad si el Stop
+// defaultSyncInterval es cada cuánto sincroniza el daemon (red de seguridad si el Stop
 // hook no dispara: terminal muerta en seco, §13.2). Solo corre con sync_auto activo. config lo
 // sobreescribe (sync_interval); "0" lo desactiva.
 const defaultSyncInterval = 5 * time.Minute
@@ -158,7 +158,7 @@ func (serveCmd) Run(ctx context.Context, args []string, app *App) error {
 		}
 	}
 
-	// Push periódico de sync: red de seguridad si el Stop hook no dispara (terminal muerta en seco).
+	// Sincronización periódica: red de seguridad si el Stop hook no dispara (terminal muerta en seco).
 	// Solo corre si los disparadores automáticos están activos (sync_auto + hub configurado) y el
 	// intervalo es > 0. Los caminos manuales (kandel sync) no dependen de esto.
 	if app.Sync != nil && config.AutoSyncEnabled() {
@@ -353,7 +353,7 @@ func hubRateLimit() hub.Option {
 	return hub.WithRateLimit(perMin, perMin)
 }
 
-// resolveSyncInterval devuelve el intervalo del push periódico de sync: KANDEL_SYNC_INTERVAL (formato
+// resolveSyncInterval devuelve el intervalo de la sincronización periódica: KANDEL_SYNC_INTERVAL (formato
 // de time.ParseDuration) si está definido, si no el default (5m). "0" (o <= 0) desactiva el timer.
 func resolveSyncInterval() time.Duration {
 	raw := strings.TrimSpace(config.Resolve(config.SyncInterval))
@@ -367,10 +367,9 @@ func resolveSyncInterval() time.Duration {
 	return d
 }
 
-// runSyncSweep corre el push periódico hasta que el contexto se cancela. Cada tick dispara un AutoPush
-// (que se omite si ya hay un auto-sync en curso). Es la red de seguridad de §13.2: si el Stop hook no
-// disparó (terminal muerta en seco), lo pendiente igual se sube en el siguiente tick. Los errores se
-// registran y no detienen el barrido: el hub puede estar inalcanzable ahora y volver luego.
+// runSyncSweep sincroniza cada intervalo hasta que el contexto se cancela: es la red de seguridad si el
+// Stop hook no disparó (terminal muerta en seco) y trae lo de las otras máquinas sin esperar a que se
+// abra una sesión.
 func runSyncSweep(ctx context.Context, app *App, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -379,16 +378,28 @@ func runSyncSweep(ctx context.Context, app *App, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			res, skipped, err := app.Sync.AutoPush(ctx)
-			switch {
-			case err != nil:
-				log.Printf("push periódico de sync: error: %v", err)
-			case skipped:
-				// ya había un sync en curso; nada que registrar.
-			case res.Count > 0:
-				log.Printf("push periódico de sync: %d fila(s) subida(s)", res.Count)
-			}
+			syncTick(ctx, app)
 		}
+	}
+}
+
+// syncTick hace una sincronización automática y registra solo lo que cambió algo. Un error no detiene el
+// barrido: el hub puede estar apagado ahora y volver en el siguiente intento.
+func syncTick(ctx context.Context, app *App) {
+	rep, skipped, err := app.Sync.AutoSync(ctx)
+	if err != nil {
+		log.Printf("sincronización periódica: error: %v", err)
+		return
+	}
+	if skipped {
+		return // ya había una en curso
+	}
+	if rep.FullReason != "" {
+		log.Printf("sincronización periódica: %s: %d memoria(s) publicada(s)", rep.FullReason, rep.FullPushed)
+	}
+	if rep.Pushed > 0 || rep.Pull.Applied > 0 || rep.Pull.Conflicts > 0 {
+		log.Printf("sincronización periódica: %d subida(s), %d bajada(s), %d conflicto(s)",
+			rep.Pushed, rep.Pull.Applied, rep.Pull.Conflicts)
 	}
 }
 

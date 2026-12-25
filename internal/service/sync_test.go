@@ -473,6 +473,9 @@ func TestAutoPushSkipsWhenAnotherSyncRuns(t *testing.T) {
 	} else if !skipped {
 		t.Fatal("AutoPull debe omitirse mientras el push tiene el guard")
 	}
+	if _, skipped, err := svc.AutoSync(ctx); err != nil || !skipped {
+		t.Fatalf("AutoSync debe omitirse mientras el push tiene el guard: skipped=%v err=%v", skipped, err)
+	}
 
 	close(client.release) // libera el primero
 	if err := <-firstErr; err != nil {

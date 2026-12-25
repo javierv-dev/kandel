@@ -84,11 +84,12 @@ type SyncUseCases interface {
 	Sync(ctx context.Context, opts service.SyncOptions) (service.SyncReport, error)
 	// Status reúne el estado local del sync y comprueba que el hub responda (`kandel sync status`).
 	Status(ctx context.Context) (service.SyncStatus, error)
-	// AutoPush/AutoPull son las variantes de los disparos automáticos (timer del daemon + hooks): se
+	// AutoPush/AutoPull/AutoSync son las variantes de los disparos automáticos (hooks y timer): se
 	// serializan entre sí y se omiten (skipped=true) si ya hay un auto-sync en curso. Viajan en App
-	// porque el daemon HTTP las cablea (endpoints /sync/push y /sync/pull + barrido periódico).
+	// porque el daemon las cablea (endpoints /sync/push y /sync/pull; AutoSync, el barrido periódico).
 	AutoPush(ctx context.Context) (service.PushResult, bool, error)
 	AutoPull(ctx context.Context) (service.PullResult, bool, error)
+	AutoSync(ctx context.Context) (service.SyncReport, bool, error)
 	ListConflicts(ctx context.Context) ([]domain.SyncConflict, error)
 	ResolveConflict(ctx context.Context, syncID string, takeRemote bool) error
 }

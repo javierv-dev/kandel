@@ -199,3 +199,58 @@ func TestAutoPullConHubAntiguoPublicaLaPrimeraVez(t *testing.T) {
 	b.syncNow()
 	assertSamePCs(t, a, b)
 }
+
+func (pc *testPC) autoSync() service.SyncReport {
+	pc.t.Helper()
+	rep, skipped, err := pc.sync.AutoSync(context.Background())
+	if err != nil || skipped {
+		pc.t.Fatalf("AutoSync: skipped=%v, %v", skipped, err)
+	}
+	return rep
+}
+
+// TestAutoSyncConColaVacia: sin nada que subir, el timer debe traer lo ajeno y notar un hub reiniciado.
+func TestAutoSyncConColaVacia(t *testing.T) {
+	bothStores(t, func(t *testing.T, h *testHub) {
+		a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+		a.save("de A")
+		a.autoSync()
+		b.save("de B")
+		b.autoSync()
+		if rep := a.autoSync(); rep.Pushed != 0 || rep.Pull.Applied != 1 {
+			t.Errorf("A debía recibir la de B sin subir nada: %+v", rep)
+		}
+		assertSamePCs(t, a, b)
+
+		h.wipe()
+		assertFull(t, a.autoSync(), hubLost, 2)
+		assertFull(t, a.autoSync(), "", 0)
+	})
+}
+
+// TestAutoSyncConHubApagado: el fallo se informa, la cola se conserva y el siguiente intento la sube.
+func TestAutoSyncConHubApagado(t *testing.T) {
+	bothStores(t, func(t *testing.T, h *testHub) {
+		a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+		a.autoSync()
+		m := a.save("sin conexión")
+		h.intercept.Store(interceptor(func(w http.ResponseWriter, _ *http.Request, _ http.HandlerFunc) {
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		if _, _, err := a.sync.AutoSync(context.Background()); err == nil {
+			t.Fatal("con el hub apagado debía dar error")
+		}
+		pending, err := a.syncRepo.PendingMemoryKeys(context.Background(), "remote")
+		if err != nil || !pending[m.SyncID] {
+			t.Fatalf("el cambio debía seguir en la cola: %v, %v", pending, err)
+		}
+
+		h.intercept.Store(interceptor(passthrough))
+		a.autoSync()
+		b.autoSync()
+		assertSamePCs(t, a, b)
+		if b.live(m.SyncID) == nil {
+			t.Error("la memoria creada sin conexión no llegó a B")
+		}
+	})
+}
