@@ -600,20 +600,23 @@ func (m *MemoryService) Delete(ctx context.Context, id int64) error {
 		if o == nil {
 			return domain.ErrNotFound
 		}
-		if err := m.memories.SoftDelete(ctx, id); err != nil {
+		// La misma fecha en la fila y en la mutación: con dos lecturas del reloj podrían diferir.
+		now := m.clock.Now().UTC()
+		if err := m.memories.SoftDelete(ctx, id, now); err != nil {
 			return err
 		}
-		return m.enqueue(ctx, *o, domain.SyncOpDelete)
+		return m.enqueue(ctx, *o, domain.SyncOpDelete, now)
 	})
 }
 
 // Restore revierte un soft-delete y vuelve a encolar la memoria como alta para el sync (deshace
-// la mutación de borrado propagada). Devuelve la memoria restaurada. domain.ErrNotFound si la
-// memoria no existe o no estaba borrada.
+// la mutación de borrado propagada). Cuenta como un cambio nuevo: updated_at queda posterior al borrado
+// para que gane al sincronizar. Devuelve la memoria restaurada. domain.ErrNotFound si la memoria no
+// existe o no estaba borrada.
 func (m *MemoryService) Restore(ctx context.Context, id int64) (domain.Memory, error) {
 	var restored domain.Memory
 	err := m.uow.Do(ctx, func(ctx context.Context) error {
-		if err := m.memories.Restore(ctx, id); err != nil {
+		if err := m.memories.Restore(ctx, id, m.clock.Now().UTC()); err != nil {
 			return err
 		}
 		o, err := m.memories.Get(ctx, id)
@@ -631,11 +634,11 @@ func (m *MemoryService) Restore(ctx context.Context, id int64) (domain.Memory, e
 
 // enqueueUpsert encola una mutación de alta/actualización para una memoria.
 func (m *MemoryService) enqueueUpsert(ctx context.Context, o domain.Memory) error {
-	return m.enqueue(ctx, o, domain.SyncOpUpsert)
+	return m.enqueue(ctx, o, domain.SyncOpUpsert, m.clock.Now().UTC())
 }
 
-// enqueue construye y encola la mutación de sync de una memoria.
-func (m *MemoryService) enqueue(ctx context.Context, o domain.Memory, op domain.SyncOp) error {
+// enqueue construye y encola la mutación de sync de una memoria, ocurrida en at.
+func (m *MemoryService) enqueue(ctx context.Context, o domain.Memory, op domain.SyncOp, at time.Time) error {
 	payload, err := marshalMemoryPayload(o)
 	if err != nil {
 		return err
@@ -648,6 +651,6 @@ func (m *MemoryService) enqueue(ctx context.Context, o domain.Memory, op domain.
 		Payload:    payload,
 		Source:     sourceLocal,
 		Project:    o.Project,
-		OccurredAt: m.clock.Now().UTC(),
+		OccurredAt: at,
 	})
 }

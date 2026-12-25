@@ -205,7 +205,7 @@ func (s *SyncService) Pull(ctx context.Context) (PullResult, error) {
 	if err != nil {
 		return PullResult{}, err
 	}
-	pendingKeys, err := s.pendingMemoryKeys(ctx)
+	pendingKeys, err := s.sync.PendingMemoryKeys(ctx, s.queueTarget)
 	if err != nil {
 		return PullResult{}, err
 	}
@@ -326,23 +326,6 @@ func newerThanDeletion(at time.Time, deleted domain.Memory) bool {
 	return deleted.DeletedAt == nil || at.After(*deleted.DeletedAt)
 }
 
-// pendingMemoryKeys devuelve el conjunto de sync_id de memorias con una mutación local sin subir. Es
-// la señal barata de edición concurrente: si un cambio remoto llega para una de estas keys, ambos
-// lados tocaron la misma memoria.
-func (s *SyncService) pendingMemoryKeys(ctx context.Context) (map[string]bool, error) {
-	pending, err := s.sync.ListPending(ctx, s.queueTarget, 0, pushBatchLimit)
-	if err != nil {
-		return nil, err
-	}
-	keys := make(map[string]bool)
-	for _, m := range pending {
-		if m.Entity == domain.SyncEntityMemory {
-			keys[m.EntityKey] = true
-		}
-	}
-	return keys, nil
-}
-
 // ListConflicts devuelve los conflictos de edición concurrente pendientes (todos los proyectos).
 func (s *SyncService) ListConflicts(ctx context.Context) ([]domain.SyncConflict, error) {
 	return s.sync.ListConflicts(ctx, "")
@@ -399,7 +382,7 @@ func (s *SyncService) applyChange(ctx context.Context, ch ports.Change, force bo
 		if !force && !existing.UpdatedAt.Before(ch.UpdatedAt) {
 			return false, false, nil // guard LWW: lo local es igual o más nuevo → no se borra
 		}
-		return true, false, s.memories.SoftDelete(ctx, existing.ID)
+		return true, false, s.memories.SoftDelete(ctx, existing.ID, ch.UpdatedAt)
 	}
 
 	incoming, err := unmarshalMemoryPayload(ch.Payload)
@@ -419,7 +402,7 @@ func (s *SyncService) applyChange(ctx context.Context, ch ports.Change, force bo
 			return false, false, nil // la versión remota es la que se borró aquí (o más vieja): sigue borrada
 		}
 		// Edición remota posterior al borrado local: se revive la fila y se le aplica el entrante.
-		if err := s.memories.Restore(ctx, existing.ID); err != nil {
+		if err := s.memories.Restore(ctx, existing.ID, incoming.UpdatedAt); err != nil {
 			return false, false, err
 		}
 		incoming.ID = existing.ID

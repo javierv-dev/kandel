@@ -52,6 +52,15 @@ func (q *queueSync) CountPending(_ context.Context, _ string) (map[domain.SyncEn
 	}
 	return out, nil
 }
+func (q *queueSync) PendingMemoryKeys(_ context.Context, _ string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, m := range q.pending {
+		if !q.acked[m.Seq] && m.Entity == domain.SyncEntityMemory {
+			out[m.EntityKey] = true
+		}
+	}
+	return out, nil
+}
 func (q *queueSync) Ack(_ context.Context, _ string, seqs []int64) error {
 	for _, s := range seqs {
 		q.acked[s] = true

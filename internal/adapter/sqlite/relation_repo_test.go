@@ -226,7 +226,7 @@ func TestCountOpenConflicts(t *testing.T) {
 	}
 	// Al borrar (lógico) una de las memorias, el conflicto deja de contarse.
 	if id, _ := idOf(t, mem, "mem-a"); true {
-		if err := mem.SoftDelete(ctx, id); err != nil {
+		if err := mem.SoftDelete(ctx, id, baseTime); err != nil {
 			t.Fatalf("SoftDelete: %v", err)
 		}
 	}

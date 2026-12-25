@@ -95,6 +95,26 @@ func (r *SyncRepo) CountPending(ctx context.Context, target string) (map[domain.
 	return out, rows.Err()
 }
 
+// PendingMemoryKeys devuelve los sync_id de todas las memorias con mutaciones sin confirmar.
+func (r *SyncRepo) PendingMemoryKeys(ctx context.Context, target string) (map[string]bool, error) {
+	rows, err := execFromCtx(ctx, r.db).QueryContext(ctx,
+		`SELECT DISTINCT entity_key FROM sync_mutations
+		  WHERE target_key = ? AND acked_at IS NULL AND entity = ?`, target, string(domain.SyncEntityMemory))
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: listar memorias pendientes: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("sqlite: escanear memoria pendiente: %w", err)
+		}
+		out[key] = true
+	}
+	return out, rows.Err()
+}
+
 // Ack confirma como replicadas las mutaciones con los Seq indicados.
 func (r *SyncRepo) Ack(ctx context.Context, target string, seqs []int64) error {
 	if len(seqs) == 0 {

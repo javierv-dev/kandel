@@ -20,6 +20,9 @@ type SyncRepo interface {
 	ListPending(ctx context.Context, target string, afterSeq int64, limit int) ([]domain.SyncMutation, error)
 	// CountPending cuenta las mutaciones sin confirmar de un destino, agrupadas por entidad.
 	CountPending(ctx context.Context, target string) (map[domain.SyncEntity]int, error)
+	// PendingMemoryKeys devuelve los sync_id de TODAS las memorias con mutaciones sin confirmar, sin
+	// límite: si faltara alguno, un Pull pisaría esa edición local sin avisar.
+	PendingMemoryKeys(ctx context.Context, target string) (map[string]bool, error)
 	// Ack confirma como replicadas las mutaciones con los Seq indicados.
 	Ack(ctx context.Context, target string, seqs []int64) error
 

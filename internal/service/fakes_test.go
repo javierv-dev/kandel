@@ -41,6 +41,9 @@ func (f *fakeSync) Ack(context.Context, string, []int64) error { return nil }
 func (f *fakeSync) CountPending(context.Context, string) (map[domain.SyncEntity]int, error) {
 	return map[domain.SyncEntity]int{}, nil
 }
+func (f *fakeSync) PendingMemoryKeys(context.Context, string) (map[string]bool, error) {
+	return nil, nil
+}
 func (f *fakeSync) GetCursor(context.Context, string) (int64, error) {
 	return 0, nil
 }
@@ -149,22 +152,27 @@ func (f *fakeObs) Update(_ context.Context, id int64, o domain.Memory) (*domain.
 	return &c, nil
 }
 
-func (f *fakeObs) SoftDelete(_ context.Context, id int64) error {
+func (f *fakeObs) SoftDelete(_ context.Context, id int64, at time.Time) error {
 	o, ok := f.items[id]
 	if !ok {
 		return nil
 	}
-	t := time.Now().UTC()
-	o.DeletedAt = &t
+	o.DeletedAt = &at
 	f.items[id] = o
 	return nil
 }
 
-func (f *fakeObs) Restore(_ context.Context, id int64) error {
+func (f *fakeObs) Restore(_ context.Context, id int64, at time.Time) error {
 	o, ok := f.items[id]
 	if !ok || o.DeletedAt == nil {
 		return domain.ErrNotFound
 	}
+	for _, prev := range []time.Time{*o.DeletedAt, o.UpdatedAt} {
+		if !at.After(prev) {
+			at = prev.Add(time.Second)
+		}
+	}
+	o.UpdatedAt = at
 	o.DeletedAt = nil
 	f.items[id] = o
 	return nil

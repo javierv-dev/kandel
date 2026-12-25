@@ -71,11 +71,13 @@ type MemoryRepo interface {
 	ListForSync(ctx context.Context, afterSyncID string, limit int) ([]domain.Memory, error)
 	// Update reemplaza los campos editables de una memoria y devuelve el estado final.
 	Update(ctx context.Context, id int64, o domain.Memory) (*domain.Memory, error)
-	// SoftDelete marca la memoria como borrada sin quitarla (DeletedAt).
-	SoftDelete(ctx context.Context, id int64) error
-	// Restore revierte un soft-delete (limpia DeletedAt). Solo afecta a memorias borradas
-	// lógicamente; si la memoria no existe o no estaba borrada, devuelve domain.ErrNotFound.
-	Restore(ctx context.Context, id int64) error
+	// SoftDelete marca la memoria como borrada sin quitarla, con at como fecha del borrado. Un borrado
+	// remoto debe pasar su fecha de ORIGEN: es la que el sync compara para decidir qué cambio gana.
+	SoftDelete(ctx context.Context, id int64, at time.Time) error
+	// Restore revierte un soft-delete (limpia DeletedAt) y fija UpdatedAt a at o, si no es posterior al
+	// borrado, a un segundo después de este: sin eso, el borrado ya replicado volvería a ganar. Solo
+	// afecta a memorias borradas; si no existe o no estaba borrada, devuelve domain.ErrNotFound.
+	Restore(ctx context.Context, id int64, at time.Time) error
 	// Recent lista memorias por recencia para navegación del usuario.
 	Recent(ctx context.Context, q RecentQuery) ([]domain.Memory, error)
 	// Search hidrata a SearchResult los vecinos devueltos por el VectorIndex, aplicando los

@@ -123,7 +123,7 @@ func TestSoftDeleteHidesMemory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	if err := repo.SoftDelete(ctx, id); err != nil {
+	if err := repo.SoftDelete(ctx, id, baseTime); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
 	got, err := repo.Get(ctx, id)
@@ -152,7 +152,7 @@ func TestRecentOnlyDeletedReturnsTrash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Add borrada: %v", err)
 	}
-	if err := repo.SoftDelete(ctx, borrada); err != nil {
+	if err := repo.SoftDelete(ctx, borrada, baseTime); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
 
@@ -185,10 +185,10 @@ func TestRestoreUndoesSoftDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	if err := repo.SoftDelete(ctx, id); err != nil {
+	if err := repo.SoftDelete(ctx, id, baseTime); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
-	if err := repo.Restore(ctx, id); err != nil {
+	if err := repo.Restore(ctx, id, baseTime); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
 	got, err := repo.Get(ctx, id)
@@ -199,7 +199,7 @@ func TestRestoreUndoesSoftDelete(t *testing.T) {
 		t.Error("tras Restore la memoria debe volver a recuperarse")
 	}
 	// Restaurar algo que no estaba borrado (ya viva) → ErrNotFound (no afecta filas).
-	if err := repo.Restore(ctx, id); err != domain.ErrNotFound {
+	if err := repo.Restore(ctx, id, baseTime); err != domain.ErrNotFound {
 		t.Errorf("Restore de una memoria viva debe dar ErrNotFound, fue %v", err)
 	}
 }

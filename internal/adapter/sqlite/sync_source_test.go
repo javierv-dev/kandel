@@ -28,7 +28,7 @@ func TestGetBySyncIDAnyIncluyeBorradas(t *testing.T) {
 	ctx := context.Background()
 
 	id := addMem(t, repo, "mem-a", "a")
-	if err := repo.SoftDelete(ctx, id); err != nil {
+	if err := repo.SoftDelete(ctx, id, baseTime); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
 	if m, _ := repo.GetBySyncID(ctx, "mem-a"); m != nil {
@@ -56,7 +56,7 @@ func TestListForSyncUnaPorSyncIDYPagina(t *testing.T) {
 	idB := addMem(t, repo, "mem-b", "b")
 	addMem(t, repo, "mem-c", "c vieja")
 	addMem(t, repo, "mem-c", "c viva")
-	if err := repo.SoftDelete(ctx, idB); err != nil {
+	if err := repo.SoftDelete(ctx, idB, baseTime); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
 
