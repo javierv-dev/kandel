@@ -63,6 +63,76 @@ func TestDetectGitRemote(t *testing.T) {
 	}
 }
 
+// Un worktree enlazado pertenece al proyecto del repositorio principal, tenga o no remoto.
+func TestDetectLinkedWorktree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git no disponible")
+	}
+	base := t.TempDir()
+	main := filepath.Join(base, "mi-repo")
+	linked := filepath.Join(base, "mi-repo-otra-rama")
+	run := func(args ...string) {
+		t.Helper()
+		args = append([]string{"-C", main, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...)
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.Mkdir(main, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run("init")
+	run("commit", "--allow-empty", "-m", "inicial")
+	run("worktree", "add", "-b", "otra-rama", linked)
+	sub := filepath.Join(linked, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dir := range []string{linked, sub} {
+		got := Detect(dir)
+		if got.Source != SourceGitRoot || got.Project != "mi-repo" || got.DirName != "mi-repo" || got.Path != linked {
+			t.Errorf("sin remoto, Detect(%q) = %+v", dir, got)
+		}
+	}
+
+	run("remote", "add", "origin", "https://github.com/acme/mi-repo.git")
+	if got := Detect(linked); got.Source != SourceGitRemote || got.Project != "mi-repo" || got.DirName != "mi-repo" {
+		t.Errorf("con remoto, Detect = %+v", got)
+	}
+
+	// Los relevos siguen separados: cada worktree es una copia de trabajo distinta.
+	mainKey, err := Worktree(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkedKey, err := Worktree(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mainKey == linkedKey {
+		t.Error("el repositorio principal y el worktree no deben compartir clave de relevo")
+	}
+}
+
+// Un submódulo también tiene .git como archivo, pero es un proyecto propio.
+func TestDetectSubmoduleKeepsOwnName(t *testing.T) {
+	base := t.TempDir()
+	sub := filepath.Join(base, "padre", "libreria")
+	if err := os.MkdirAll(filepath.Join(base, "padre", ".git", "modules", "libreria"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, ".git"), []byte("gitdir: ../.git/modules/libreria\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := Detect(sub); got.DirName != "libreria" {
+		t.Errorf("dirName = %q, se esperaba libreria", got.DirName)
+	}
+}
+
 func TestDetectDirBasename(t *testing.T) {
 	// Directorio sin .git en ninguna parte de su cadena propia.
 	dir := t.TempDir()
