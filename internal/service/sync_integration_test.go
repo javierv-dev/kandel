@@ -24,7 +24,7 @@ func (c *tokenCapturingClient) Push(_ context.Context, _, token string, changes 
 	return "", nil
 }
 
-func (c *tokenCapturingClient) Ping(context.Context) error { return nil }
+func (c *tokenCapturingClient) Ping(context.Context) (string, error) { return "", nil }
 
 func (c *tokenCapturingClient) Pull(_ context.Context, _, _ string, cursor int64, _ string) (ports.PullResponse, error) {
 	return ports.PullResponse{Cursor: cursor}, nil

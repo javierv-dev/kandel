@@ -136,7 +136,7 @@ func (c *fakeClient) Push(_ context.Context, _, token string, changes []ports.Ch
 	c.pushed = append(c.pushed, changes)
 	return "", nil // como un hub antiguo: no se identifica
 }
-func (c *fakeClient) Ping(context.Context) error { return c.pingErr }
+func (c *fakeClient) Ping(context.Context) (string, error) { return "", c.pingErr }
 func (c *fakeClient) Pull(_ context.Context, _, _ string, cursor int64, _ string) (ports.PullResponse, error) {
 	c.gotCursor = cursor
 	return ports.PullResponse{Changes: c.pullChanges, Cursor: c.pullCursor}, nil
@@ -436,7 +436,7 @@ func (c *blockingClient) Push(context.Context, string, string, []ports.Change) (
 	<-c.release
 	return "", nil
 }
-func (c *blockingClient) Ping(context.Context) error { return nil }
+func (c *blockingClient) Ping(context.Context) (string, error) { return "", nil }
 func (c *blockingClient) Pull(context.Context, string, string, int64, string) (ports.PullResponse, error) {
 	return ports.PullResponse{}, nil
 }

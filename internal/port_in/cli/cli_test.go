@@ -578,7 +578,7 @@ func TestSyncStatus(t *testing.T) {
 		t.Fatalf("sync status devolvió error: %v", err)
 	}
 	got := out.String()
-	for _, want := range []string{"http://localhost:8766", "43 caracteres", "el hub responde", "4 memoria(s)", "nunca se sincronizó", "1 pendiente"} {
+	for _, want := range []string{"http://localhost:8766", "43 caracteres", "el hub responde", "4 memoria(s)", "todavía no se bajó nada", "1 pendiente"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("status debe incluir %q:\n%s", want, got)
 		}

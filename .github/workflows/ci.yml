@@ -28,6 +28,11 @@ jobs:
       - name: Pruebas
         run: go test ./...
 
+      - name: Pruebas con detector de carreras (hub y sincronización)
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./internal/hub ./internal/service
+
   # Job de build de release (§21 Eje 1): solo corre al empujar un tag vX.Y.Z. Cross-compila el binario
   # estático (CGO_ENABLED=0) para cada plataforma soportada, inyecta los metadatos de versión por
   # ldflags y sube cada binario como artifact. NO toca la GitHub Release: la publicación queda en un

@@ -84,18 +84,34 @@ func (serveCmd) Run(ctx context.Context, args []string, app *App) error {
 	// Por defecto vacío: si no se pasa --addr, se compone desde KANDEL_PORT en 127.0.0.1.
 	addr := fs.String("addr", "", "dirección donde escuchar (por defecto 127.0.0.1:$KANDEL_PORT)")
 	syncHub := fs.Bool("sync-hub", false, "arranca el hub de sincronización en vez de la API local")
+	mode := fs.String("mode", "", "con --sync-hub: relay (solo en RAM) o backup (en hub.db) (default: sync_hub_mode, backup)")
 	tlsCert := fs.String("tls-cert", "", "con --sync-hub: certificado TLS (PEM) para servir HTTPS directo (default: sync_hub_tls_cert)")
 	tlsKey := fs.String("tls-key", "", "con --sync-hub: clave privada TLS (PEM) (default: sync_hub_tls_key)")
 	fs.Usage = func() {
 		fmt.Fprintln(app.Err, "uso: kandel serve [--addr 127.0.0.1:8765]")
-		fmt.Fprintln(app.Err, "     kandel serve --sync-hub [--addr 127.0.0.1:8766] [--tls-cert cert.pem --tls-key key.pem]")
+		fmt.Fprintln(app.Err, "     kandel serve --sync-hub [--mode relay|backup] [--addr 127.0.0.1:8766] [--tls-cert cert.pem --tls-key key.pem]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// Un --mode vacío pero escrito es un valor desconocido, no "usa la configuración".
+	modeSet := false
+	fs.Visit(func(f *flag.Flag) { modeSet = modeSet || f.Name == "mode" })
+	if modeSet && !*syncHub {
+		return errors.New("--mode solo vale para el hub: úsalo junto con --sync-hub")
+	}
 	if *syncHub {
+		raw := *mode
+		if !modeSet {
+			raw = config.Resolve(config.SyncHubMode)
+		}
+		hubMode, err := config.ParseHubMode(raw)
+		if err != nil {
+			return err
+		}
 		return serveHub(ctx, app, hubServeOptions{
+			mode:    hubMode,
 			addr:    strings.TrimSpace(*addr),
 			tlsCert: strings.TrimSpace(*tlsCert),
 			tlsKey:  strings.TrimSpace(*tlsKey),
@@ -167,6 +183,7 @@ func (serveCmd) Run(ctx context.Context, args []string, app *App) error {
 
 // hubServeOptions son los ajustes de `serve --sync-hub` que llegan por flag; vacíos caen a config.
 type hubServeOptions struct {
+	mode    string // ya resuelto y validado
 	addr    string
 	tlsCert string
 	tlsKey  string
@@ -179,11 +196,14 @@ const hubShutdownGrace = 10 * time.Second
 // proceso APARTE del daemon (aunque comparta binario): no corre lógica de dominio, solo guarda filas
 // y arbitra por LWW. Escucha en la dirección dada, o en sync_hub_addr (default 127.0.0.1:8766).
 //
+// En modo backup guarda en hub.db; en modo relay, solo en RAM y sin tocar ese archivo.
+//
 // Con certificado y clave TLS sirve HTTPS directo (LAN, Tailscale); sin ellos sirve HTTP y debe ir
 // detrás de un reverse proxy local que termine el TLS (Caddy). Se apaga de forma ordenada con Ctrl+C o
 // SIGTERM (systemd stop): deja terminar las peticiones en curso y cierra la base limpia.
 func serveHub(ctx context.Context, app *App, opts hubServeOptions) error {
-	if app.OpenHub == nil {
+	relay := opts.mode == config.HubModeRelay
+	if !relay && app.OpenHub == nil {
 		return errors.New("hub no cableado: esta build no puede hospedar el hub de sync")
 	}
 	addr := opts.addr
@@ -208,15 +228,25 @@ func serveHub(ctx context.Context, app *App, opts hubServeOptions) error {
 			"rechazan http:// fuera de localhost.\n", addr)
 	}
 
-	store, closeStore, err := app.OpenHub(ctx)
-	if err != nil {
-		return fmt.Errorf("abrir el almacén del hub: %w", err)
+	// En relay no se llama a OpenHub: es lo que garantiza que hub.db no se abra ni se cree.
+	var store hub.Store
+	if relay {
+		store = hub.NewMemoryStore()
+		fmt.Fprintln(app.Out, "modo relay: las memorias quedan solo en RAM y se pierden al apagar el hub; "+
+			"cada PC conserva las suyas")
+	} else {
+		persistent, closeStore, err := app.OpenHub(ctx)
+		if err != nil {
+			return fmt.Errorf("abrir el almacén del hub: %w", err)
+		}
+		defer closeStore()
+		store = persistent
+		fmt.Fprintln(app.Out, "modo backup: las memorias se guardan en hub.db")
 	}
-	defer closeStore()
 
 	srv := &nethttp.Server{
 		Addr:    addr,
-		Handler: hub.Handler(store, hubRateLimit()),
+		Handler: hub.Handler(store, hubRateLimit(), hub.WithMode(opts.mode)),
 		// Timeouts: sin ellos un cliente lento (o malicioso) retiene conexiones para siempre.
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,

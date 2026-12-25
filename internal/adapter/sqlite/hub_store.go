@@ -2,9 +2,7 @@ package sqlite
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"sync"
 	"time"
@@ -75,12 +73,8 @@ func OpenHubStore(ctx context.Context, path string) (*HubStore, error) {
 // loadHubID devuelve el identificador de la base y lo crea la primera vez (también en un hub.db
 // anterior a hub_meta). Inserta y luego lee para que dos aperturas simultáneas obtengan el mismo.
 func loadHubID(ctx context.Context, db *sql.DB) (string, error) {
-	raw := make([]byte, 16) // 128 bits
-	if _, err := rand.Read(raw); err != nil {
-		return "", fmt.Errorf("hubstore: generar hub_id: %w", err)
-	}
 	if _, err := db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO hub_meta (key, value) VALUES ('hub_id', ?)`, hex.EncodeToString(raw)); err != nil {
+		`INSERT OR IGNORE INTO hub_meta (key, value) VALUES ('hub_id', ?)`, hub.NewID()); err != nil {
 		return "", fmt.Errorf("hubstore: guardar hub_id: %w", err)
 	}
 	var id string

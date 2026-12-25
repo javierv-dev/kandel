@@ -258,24 +258,32 @@ func (c *Client) pullPage(ctx context.Context, ns, target string, cursor int64, 
 }
 
 // Ping comprueba que el hub responde (GET /healthz, sin token). Sirve para diagnosticar la conexión
-// (`kandel sync status`) sin tocar datos. Valida antes el transporte como Push/Pull.
-func (c *Client) Ping(ctx context.Context) error {
+// (`kandel sync status`) sin tocar datos. Valida antes el transporte como Push/Pull. Devuelve el modo
+// que informa el hub.
+func (c *Client) Ping(ctx context.Context) (string, error) {
 	if err := ValidateHubURL(c.host); err != nil {
-		return err
+		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.host+"/healthz", nil)
 	if err != nil {
-		return fmt.Errorf("httpsync: construir ping: %w", err)
+		return "", fmt.Errorf("httpsync: construir ping: %w", err)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
+		return "", fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return statusError("ping", resp)
+		return "", statusError("ping", resp)
 	}
-	return nil
+	// El modo es informativo: un cuerpo que no se entiende no convierte en fallo un hub que responde.
+	var health struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&health); err != nil {
+		return "", nil
+	}
+	return health.Mode, nil
 }
 
 // changesURL arma la ruta /{ns}/{target}/changes escapando el target (es un token, puede traer

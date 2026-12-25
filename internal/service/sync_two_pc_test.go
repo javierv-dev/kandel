@@ -15,6 +15,7 @@ import (
 
 	"github.com/javierv-dev/kandel/internal/adapter/httpsync"
 	"github.com/javierv-dev/kandel/internal/adapter/sqlite"
+	"github.com/javierv-dev/kandel/internal/config"
 	"github.com/javierv-dev/kandel/internal/domain"
 	"github.com/javierv-dev/kandel/internal/hub"
 	"github.com/javierv-dev/kandel/internal/service"
@@ -43,11 +44,13 @@ func (downEmbedder) EmbedBatch(context.Context, []string) ([][]float32, error) {
 func (downEmbedder) Dimensions() int { return 3 }
 func (downEmbedder) Model() string   { return "test" }
 
-// testHub es un hub real por HTTP cuyo almacén se puede vaciar sin cambiar de URL.
+// testHub es un hub real por HTTP cuyo almacén se puede vaciar sin cambiar de URL. mode elige el
+// almacén: en disco (backup) o en RAM (relay), donde vaciarlo equivale a reiniciar el hub.
 type testHub struct {
 	t         *testing.T
+	mode      string
 	url       string
-	path      string       // hub.db del almacén vigente tras el último wipe
+	path      string       // hub.db del almacén vigente tras el último wipe (vacío en relay)
 	handler   atomic.Value // http.HandlerFunc
 	intercept atomic.Value // interceptor
 	posts     atomic.Int32 // subidas recibidas
@@ -58,9 +61,23 @@ type interceptor func(w http.ResponseWriter, r *http.Request, serve http.Handler
 
 func passthrough(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) { serve(w, r) }
 
+// newTestHub es el hub en disco.
 func newTestHub(t *testing.T) *testHub {
 	t.Helper()
-	h := &testHub{t: t}
+	return newHubInMode(t, config.HubModeBackup)
+}
+
+// bothStores corre la prueba contra los dos almacenes del hub.
+func bothStores(t *testing.T, test func(t *testing.T, h *testHub)) {
+	t.Helper()
+	for _, mode := range []string{config.HubModeBackup, config.HubModeRelay} {
+		t.Run(mode, func(t *testing.T) { test(t, newHubInMode(t, mode)) })
+	}
+}
+
+func newHubInMode(t *testing.T, mode string) *testHub {
+	t.Helper()
+	h := &testHub{t: t, mode: mode}
 	h.wipe()
 	h.intercept.Store(interceptor(passthrough))
 	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,13 +104,16 @@ func (h *testHub) wipe() {
 
 func (h *testHub) emptyStore() (string, http.HandlerFunc) {
 	h.t.Helper()
+	if h.mode == config.HubModeRelay {
+		return "", hub.Handler(hub.NewMemoryStore(), hub.WithMode(h.mode)).ServeHTTP
+	}
 	path := filepath.Join(h.t.TempDir(), "hub.db")
 	store, err := sqlite.OpenHubStore(context.Background(), path)
 	if err != nil {
 		h.t.Fatalf("OpenHubStore: %v", err)
 	}
 	h.t.Cleanup(func() { store.Close() })
-	return path, hub.Handler(store).ServeHTTP
+	return path, hub.Handler(store, hub.WithMode(h.mode)).ServeHTTP
 }
 
 // wipeBefore vacía el hub justo antes de la n-ésima petición con ese método: un reinicio a medias.
@@ -122,7 +142,7 @@ func (h *testHub) rollback() {
 	}
 }
 
-// legacy imita un hub anterior a hub_id: ignora el parámetro y no lo responde.
+// legacy imita un hub anterior a hub_id: ignora el parámetro y no informa hub_id ni modo.
 func (h *testHub) legacy() { h.intercept.Store(h.asLegacy()) }
 
 func (h *testHub) asLegacy() interceptor {
@@ -137,6 +157,7 @@ func (h *testHub) asLegacy() interceptor {
 			h.t.Errorf("respuesta del hub: %v", err)
 		}
 		delete(body, "hub_id")
+		delete(body, "mode")
 		w.WriteHeader(rec.Code)
 		_ = json.NewEncoder(w).Encode(body)
 	}
@@ -223,46 +244,52 @@ var twoPCStart = time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)
 func TestRestauradaVuelveALasDosPC(t *testing.T) {
 	for _, pause := range []time.Duration{0, time.Hour} {
 		t.Run(fmt.Sprintf("pausa %s", pause), func(t *testing.T) {
-			h := newTestHub(t)
-			a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
-			m := a.save("restaurable")
-			a.syncNow()
-			b.syncNow()
-
-			a.clock.advance(time.Hour)
-			a.delete(m.ID)
-			a.syncNow()
-			b.syncNow()
-			if b.live(m.SyncID) != nil {
-				t.Fatal("el borrado debía llegar a la otra PC")
-			}
-
-			a.clock.advance(pause)
-			a.restore(m.ID)
-			a.syncNow()
-			b.syncNow()
-			if a.live(m.SyncID) == nil {
-				t.Error("la PC que restauró volvió a perder la memoria")
-			}
-			if b.live(m.SyncID) == nil {
-				t.Error("la restauración no llegó a la otra PC")
-			}
-
-			// Bajar todo desde 0 tampoco debe volver a borrarla.
-			if _, err := a.sync.Sync(context.Background(), service.SyncOptions{Full: true}); err != nil {
-				t.Fatalf("Sync completo: %v", err)
-			}
-			if a.live(m.SyncID) == nil {
-				t.Error("una bajada completa volvió a borrar la memoria restaurada")
-			}
+			bothStores(t, func(t *testing.T, h *testHub) { testRestaurada(t, h, pause) })
 		})
+	}
+}
+
+func testRestaurada(t *testing.T, h *testHub, pause time.Duration) {
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	m := a.save("restaurable")
+	a.syncNow()
+	b.syncNow()
+
+	a.clock.advance(time.Hour)
+	a.delete(m.ID)
+	a.syncNow()
+	b.syncNow()
+	if b.live(m.SyncID) != nil {
+		t.Fatal("el borrado debía llegar a la otra PC")
+	}
+
+	a.clock.advance(pause)
+	a.restore(m.ID)
+	a.syncNow()
+	b.syncNow()
+	if a.live(m.SyncID) == nil {
+		t.Error("la PC que restauró volvió a perder la memoria")
+	}
+	if b.live(m.SyncID) == nil {
+		t.Error("la restauración no llegó a la otra PC")
+	}
+
+	// Bajar todo desde 0 tampoco debe volver a borrarla.
+	if _, err := a.sync.Sync(context.Background(), service.SyncOptions{Full: true}); err != nil {
+		t.Fatalf("Sync completo: %v", err)
+	}
+	if a.live(m.SyncID) == nil {
+		t.Error("una bajada completa volvió a borrar la memoria restaurada")
 	}
 }
 
 // TestBorradoRemotoConservaSuFecha: B debe fechar el borrado cuando ocurrió en A, no cuando lo recibió.
 // Con la hora de recepción, una restauración hecha entre ambos momentos parecería anterior al borrado.
 func TestBorradoRemotoConservaSuFecha(t *testing.T) {
-	h := newTestHub(t)
+	bothStores(t, testBorradoRemotoConservaSuFecha)
+}
+
+func testBorradoRemotoConservaSuFecha(t *testing.T, h *testHub) {
 	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
 	m := a.save("borrada en A")
 	a.syncNow()
@@ -285,8 +312,11 @@ func TestBorradoRemotoConservaSuFecha(t *testing.T) {
 
 // TestChoqueConColaLarga: una edición pendiente se detecta aunque tenga más de un lote por delante.
 func TestChoqueConColaLarga(t *testing.T) {
+	bothStores(t, testChoqueConColaLarga)
+}
+
+func testChoqueConColaLarga(t *testing.T, h *testHub) {
 	ctx := context.Background()
-	h := newTestHub(t)
 	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
 	m := a.save("compartida")
 	a.syncNow()
@@ -383,7 +413,10 @@ func (pc *testPC) insertUnqueued(syncID string) {
 // TestHubVaciadoYRepobladoNoPasaInadvertido (P1): si otra PC republica antes, el cursor viejo ya no
 // supera al del hub; sin identificador se perdían filas sin aviso.
 func TestHubVaciadoYRepobladoNoPasaInadvertido(t *testing.T) {
-	h := newTestHub(t)
+	bothStores(t, testHubVaciadoYRepobladoNoPasaInadvertido)
+}
+
+func testHubVaciadoYRepobladoNoPasaInadvertido(t *testing.T, h *testHub) {
 	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
 	a.save("primera de A")
 	a.save("segunda de A")
@@ -406,8 +439,11 @@ func TestHubVaciadoYRepobladoNoPasaInadvertido(t *testing.T) {
 // TestAutoPullPrevioNoImpidePublicarLasAntiguas (P2): el AutoPull mueve el cursor, así que "cursor 0"
 // ya no sirve para saber si falta la primera publicación.
 func TestAutoPullPrevioNoImpidePublicarLasAntiguas(t *testing.T) {
+	bothStores(t, testAutoPullPrevioNoImpidePublicarLasAntiguas)
+}
+
+func testAutoPullPrevioNoImpidePublicarLasAntiguas(t *testing.T, h *testHub) {
 	ctx := context.Background()
-	h := newTestHub(t)
 	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
 	b.save("ya publicada por B")
 	b.syncNow()
@@ -456,8 +492,11 @@ const manyRows = 600
 // TestSegundoSyncSinCambiosNoRepublica incluye una PC sin memorias: no viaja ningún lote y aun así el
 // hub debe quedar dado por publicado con el hub_id que informó la bajada.
 func TestSegundoSyncSinCambiosNoRepublica(t *testing.T) {
+	bothStores(t, testSegundoSyncSinCambiosNoRepublica)
+}
+
+func testSegundoSyncSinCambiosNoRepublica(t *testing.T, h *testHub) {
 	ctx := context.Background()
-	h := newTestHub(t)
 	empty := newTestPC(t, h, twoPCStart)
 	assertFull(t, empty.syncNow(), firstSync, 0)
 	assertFull(t, empty.syncNow(), "", 0)
@@ -478,8 +517,11 @@ func TestSegundoSyncSinCambiosNoRepublica(t *testing.T) {
 // TestHubReiniciadoEntrePaginasDeBajada: un sync de solo bajada ve el cambio de hub y no publica; la
 // siguiente sincronización completa debe hacerlo.
 func TestHubReiniciadoEntrePaginasDeBajada(t *testing.T) {
+	bothStores(t, testHubReiniciadoEntrePaginasDeBajada)
+}
+
+func testHubReiniciadoEntrePaginasDeBajada(t *testing.T, h *testHub) {
 	ctx := context.Background()
-	h := newTestHub(t)
 	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
 	b.save("propia de B")
 	b.syncNow()
@@ -510,7 +552,10 @@ func TestHubReiniciadoEntrePaginasDeBajada(t *testing.T) {
 // TestHubReiniciadoEntreLotesDePublicacion: con los lotes repartidos entre dos hubs no se puede dar
 // nada por publicado.
 func TestHubReiniciadoEntreLotesDePublicacion(t *testing.T) {
-	h := newTestHub(t)
+	bothStores(t, testHubReiniciadoEntreLotesDePublicacion)
+}
+
+func testHubReiniciadoEntreLotesDePublicacion(t *testing.T, h *testHub) {
 	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
 	for i := range manyRows {
 		a.insertUnqueued(fmt.Sprintf("a-%03d", i))
@@ -552,8 +597,11 @@ func TestClienteNuevoConHubAntiguo(t *testing.T) {
 // TestClienteActualizadoBajaDesdeCero: un cursor de v10 no dice de qué hub es. Si el hub cambió, seguir
 // desde él perdería filas; y bajar de nuevo no significa que el hub perdiera su historial.
 func TestClienteActualizadoBajaDesdeCero(t *testing.T) {
+	bothStores(t, testClienteActualizadoBajaDesdeCero)
+}
+
+func testClienteActualizadoBajaDesdeCero(t *testing.T, h *testHub) {
 	ctx := context.Background()
-	h := newTestHub(t)
 	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
 	a.save("primera de A")
 	a.save("segunda de A")
@@ -605,7 +653,10 @@ func TestHubRetrocedidoConElMismoIDSeRepone(t *testing.T) {
 
 // TestSyncCompletoInterrumpidoSeRepite: --full falla al publicar y el siguiente sync normal lo termina.
 func TestSyncCompletoInterrumpidoSeRepite(t *testing.T) {
-	h := newTestHub(t)
+	bothStores(t, testSyncCompletoInterrumpidoSeRepite)
+}
+
+func testSyncCompletoInterrumpidoSeRepite(t *testing.T, h *testHub) {
 	a := newTestPC(t, h, twoPCStart)
 	a.insertUnqueued("antigua")
 	a.syncNow()
@@ -649,4 +700,77 @@ func TestHubAntiguoReintentaLaPublicacionFallida(t *testing.T) {
 	assertFull(t, a.syncNow(), firstSync, 2)
 	b.syncNow()
 	assertSamePCs(t, a, b)
+}
+
+// TestReiniciarElHubRelayNoPierdeMemorias: con el hub apagado cada PC sigue trabajando; al volver vacío,
+// las dos republican y ni se pierde nada ni revive lo borrado.
+func TestReiniciarElHubRelayNoPierdeMemorias(t *testing.T) {
+	ctx := context.Background()
+	h := newHubInMode(t, config.HubModeRelay)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	a.save("intacta")
+	doomed := a.save("se borra en A")
+	edited := a.save("se edita en B")
+	a.syncNow()
+	b.syncNow()
+
+	a.clock.advance(time.Hour)
+	a.delete(doomed.ID)
+	a.save("nueva de A")
+	b.clock.advance(time.Hour)
+	content := "editada con el hub apagado"
+	if _, err := b.memories.Update(ctx, b.live(edited.SyncID).ID, service.UpdateInput{Content: &content}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	b.save("nueva de B")
+	h.wipe()
+
+	// B va primero y todavía tiene viva la memoria que A borró.
+	if rep := b.syncNow(); rep.FullReason != hubLost {
+		t.Errorf("B debía notar el reinicio: %+v", rep)
+	}
+	if rep := a.syncNow(); rep.FullReason != hubLost {
+		t.Errorf("A debía notar el reinicio: %+v", rep)
+	}
+	b.syncNow()
+
+	// Una PC nueva solo puede recibir lo que el hub tiene: comprueba que quedó completo.
+	c := newTestPC(t, h, twoPCStart)
+	c.syncNow()
+	assertSamePCs(t, a, b)
+	assertSamePCs(t, a, c)
+	if got := len(a.snapshot()); got != 4 {
+		t.Errorf("se esperaban 4 memorias vivas, hay %d: %v", got, a.snapshot())
+	}
+	if a.live(doomed.SyncID) != nil || b.live(doomed.SyncID) != nil {
+		t.Error("la memoria borrada revivió")
+	}
+	if got := b.live(edited.SyncID); got == nil || got.Content != content {
+		t.Errorf("se perdió la edición hecha con el hub apagado: %+v", got)
+	}
+}
+
+func TestStatusInformaModoYPublicado(t *testing.T) {
+	bothStores(t, func(t *testing.T, h *testHub) {
+		a := newTestPC(t, h, twoPCStart)
+		status := func() service.SyncStatus {
+			t.Helper()
+			st, err := a.sync.Status(context.Background())
+			if err != nil || st.HubErr != nil {
+				t.Fatalf("Status: %v, %v", err, st.HubErr)
+			}
+			if st.HubMode != h.mode {
+				t.Errorf("modo %q, se esperaba %q", st.HubMode, h.mode)
+			}
+			return st
+		}
+		if st := status(); st.HubID != "" || st.PublishedHubID != "" {
+			t.Errorf("sin sincronizar no hay nada recordado: %+v", st)
+		}
+		a.save("única")
+		a.syncNow()
+		if st := status(); st.HubID == "" || st.PublishedHubID != st.HubID {
+			t.Errorf("tras sincronizar debía constar como publicado: %+v", st)
+		}
+	})
 }

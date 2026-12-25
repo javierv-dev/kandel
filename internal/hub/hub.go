@@ -10,7 +10,9 @@ package hub
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,6 +76,13 @@ type Store interface {
 	Since(ctx context.Context, ns, token string, cursor int64, limit int) (Page, error)
 }
 
+// NewID genera un hub_id: 128 bits aleatorios en hexadecimal. Lo usan los dos almacenes.
+func NewID() string {
+	raw := make([]byte, 16)
+	_, _ = rand.Read(raw) // desde Go 1.24 no devuelve error: si no hay aleatoriedad, aborta el proceso
+	return hex.EncodeToString(raw)
+}
+
 // handlerOptions recoge los ajustes opcionales del Handler. El paquete hub NO lee config a propósito
 // (es un store genérico sin lógica de dominio); los ajustes los inyecta el servidor (serveHub).
 type handlerOptions struct {
@@ -81,6 +90,7 @@ type handlerOptions struct {
 	rateBurst     int
 	maxBodyBytes  int64
 	logf          func(format string, args ...any)
+	mode          string
 }
 
 // Option configura el Handler.
@@ -106,6 +116,12 @@ func WithLogger(logf func(format string, args ...any)) Option {
 	return func(o *handlerOptions) { o.logf = logf }
 }
 
+// WithMode hace que /healthz informe el modo del hub. Va sin autenticación, así que debe ser solo el
+// nombre del modo. Vacío no informa nada.
+func WithMode(mode string) Option {
+	return func(o *handlerOptions) { o.mode = mode }
+}
+
 // Handler construye el enrutador del hub. Rutas namespaced con token en la ruta y como Bearer, más un
 // GET /healthz sin autenticación para comprobaciones de vida (proxy, systemd, `kandel sync status`).
 // Con WithRateLimit, envuelve el enrutador en un limitador por IP (defensa en profundidad contra fuerza
@@ -122,7 +138,7 @@ func Handler(store Store, opts ...Option) http.Handler {
 		o.logf = log.Printf
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", handleHealth)
+	mux.HandleFunc("GET /healthz", handleHealth(o.mode))
 	mux.HandleFunc("POST /{ns}/{token}/changes", handleApply(store, o))
 	mux.HandleFunc("GET /{ns}/{token}/changes", handleSince(store, o))
 
@@ -162,9 +178,16 @@ type sinceResponse struct {
 	HubID string `json:"hub_id,omitempty"`
 }
 
-// handleHealth responde 200 sin tocar el store ni pedir token: solo confirma que el proceso está vivo.
-func handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+// handleHealth responde 200 sin tocar el store ni pedir token: solo confirma que el proceso está vivo
+// y, si se conoce, en qué modo corre.
+func handleHealth(mode string) http.HandlerFunc {
+	body := map[string]string{"status": "ok"}
+	if mode != "" {
+		body["mode"] = mode
+	}
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, body)
+	}
 }
 
 // handleApply recibe un lote de filas (POST .../changes) y las aplica con LWW.

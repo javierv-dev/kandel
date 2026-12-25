@@ -322,3 +322,24 @@ func TestValidateEmbedProvider(t *testing.T) {
 		t.Error("un proveedor desconocido debería rechazarse")
 	}
 }
+
+func TestModoDelHub(t *testing.T) {
+	t.Setenv("KANDEL_DATA_DIR", t.TempDir())
+	t.Setenv(SyncHubMode.Env, "")
+	if got := Resolve(SyncHubMode); got != HubModeBackup {
+		t.Errorf("sin configurar debe ser %s, fue %q", HubModeBackup, got)
+	}
+	if k, ok := KeyByFile("sync_hub_mode"); !ok || k.Env != "KANDEL_SYNC_HUB_MODE" {
+		t.Errorf("sync_hub_mode debe estar en la lista de claves: %+v, %v", k, ok)
+	}
+	for raw, want := range map[string]string{"relay": HubModeRelay, " Backup ": HubModeBackup} {
+		if got, err := ParseHubMode(raw); err != nil || got != want {
+			t.Errorf("ParseHubMode(%q) = %q, %v", raw, got, err)
+		}
+	}
+	for _, raw := range []string{"", "puente", "relay,backup"} {
+		if _, err := ParseHubMode(raw); err == nil {
+			t.Errorf("ParseHubMode(%q) debía fallar", raw)
+		}
+	}
+}

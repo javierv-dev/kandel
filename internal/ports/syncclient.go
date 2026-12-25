@@ -45,6 +45,7 @@ type SyncClient interface {
 	// Si el cursor no es de ese hub (otro identificador, o iba por delante de su historial), el hub
 	// sirve desde 0 con Reset. Un hub antiguo solo detecta lo segundo, y Cursor queda MENOR que cursor.
 	Pull(ctx context.Context, ns, target string, cursor int64, hubID string) (PullResponse, error)
-	// Ping comprueba que el hub responde, sin token ni datos (diagnóstico de conexión).
-	Ping(ctx context.Context) error
+	// Ping comprueba que el hub responde, sin token ni datos (diagnóstico de conexión). mode es el modo
+	// que informa el hub; vacío si es un hub anterior que no lo informa.
+	Ping(ctx context.Context) (mode string, err error)
 }

@@ -183,8 +183,8 @@ func run(args []string) error {
 		BuildDate:     buildDate,
 		Schema:        schemaVersion,
 		Update:        updateChecker,
-		// OpenHub abre la base del hub bajo demanda (solo `serve --sync-hub`), separada de la del
-		// cliente: el hub es un almacén sin lógica de dominio.
+		// OpenHub abre la base del hub bajo demanda (solo `serve --sync-hub` en modo backup), separada
+		// de la del cliente: el hub es un almacén sin lógica de dominio.
 		OpenHub: func(ctx context.Context) (hub.Store, func() error, error) {
 			dir, err := config.DefaultDir()
 			if err != nil {

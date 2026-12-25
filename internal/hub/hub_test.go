@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -230,7 +231,7 @@ func TestHealthzSinToken(t *testing.T) {
 		t.Fatalf("healthz debe dar 200 sin token, dio %d", resp.StatusCode)
 	}
 	// El cliente real lo usa como Ping.
-	if err := httpsync.NewClient(base).Ping(context.Background()); err != nil {
+	if _, err := httpsync.NewClient(base).Ping(context.Background()); err != nil {
 		t.Fatalf("Ping contra el hub real: %v", err)
 	}
 }
@@ -368,6 +369,36 @@ func TestHubIDYReset(t *testing.T) {
 		got := call(http.MethodGet, tc.query, "")
 		if len(got.Changes) != tc.rows || got.Reset != tc.reset || got.HubID != store.ID() {
 			t.Errorf("%s: %d fila(s), reset=%v, hub_id=%q", tc.query, len(got.Changes), got.Reset, got.HubID)
+		}
+	}
+}
+
+// TestHealthzInformaElModo: con modo lo responde y el cliente lo lee; sin modo, la respuesta es la de
+// un hub anterior.
+func TestHealthzInformaElModo(t *testing.T) {
+	cases := map[string]string{
+		"":       `{"status":"ok"}`,
+		"relay":  `{"mode":"relay","status":"ok"}`,
+		"backup": `{"mode":"backup","status":"ok"}`,
+	}
+	for mode, want := range cases {
+		srv := httptest.NewServer(hub.Handler(hub.NewMemoryStore(), hub.WithMode(mode)))
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/healthz")
+		if err != nil {
+			t.Fatalf("healthz: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("leer healthz: %v", err)
+		}
+		if got := strings.TrimSpace(string(body)); got != want {
+			t.Errorf("modo %q: cuerpo %s, se esperaba %s", mode, got, want)
+		}
+		if got, err := httpsync.NewClient(srv.URL).Ping(context.Background()); err != nil || got != mode {
+			t.Errorf("Ping: %q, %v; se esperaba %q", got, err, mode)
 		}
 	}
 }

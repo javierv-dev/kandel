@@ -115,6 +115,7 @@ func runSyncStatus(ctx context.Context, app *App) error {
 		fmt.Fprintf(app.Out, "conexión:   ❌ el hub no responde: %v\n", st.HubErr)
 	} else {
 		fmt.Fprintln(app.Out, "conexión:   ✅ el hub responde")
+		fmt.Fprintf(app.Out, "modo:       %s\n", hubModeLabel(st.HubMode))
 	}
 	fmt.Fprintf(app.Out, "pendientes: %d memoria(s) por subir", st.PendingMemories)
 	if st.PendingOther > 0 {
@@ -122,16 +123,46 @@ func runSyncStatus(ctx context.Context, app *App) error {
 	}
 	fmt.Fprintln(app.Out)
 	if st.Cursor == 0 {
-		fmt.Fprintln(app.Out, "cursor:     0 (nunca se sincronizó con este hub: el próximo `kandel sync` publicará todas las memorias)")
+		fmt.Fprintln(app.Out, "cursor:     0 (todavía no se bajó nada de este hub)")
 	} else {
 		fmt.Fprintf(app.Out, "cursor:     %d\n", st.Cursor)
 	}
+	fmt.Fprintf(app.Out, "publicado:  %s\n", publishedLabel(st))
 	if st.Conflicts > 0 {
 		fmt.Fprintf(app.Out, "conflictos: ⚠️ %d pendiente(s): revisa con `kandel sync conflicts`\n", st.Conflicts)
 	} else {
 		fmt.Fprintln(app.Out, "conflictos: ninguno")
 	}
 	return nil
+}
+
+// hubModeLabel describe el modo que informa el hub.
+func hubModeLabel(mode string) string {
+	switch mode {
+	case config.HubModeRelay:
+		return "relay (puente: guarda en RAM y se vacía al apagarlo)"
+	case config.HubModeBackup:
+		return "backup (respaldo: guarda en disco)"
+	case "":
+		return "sin informar (hub anterior)"
+	default:
+		// Viene de la red: %q neutraliza caracteres de control.
+		return fmt.Sprintf("%q (desconocido para esta versión)", mode)
+	}
+}
+
+// publishedLabel dice si el hub ya recibió todas las memorias de esta máquina. Se basa en lo guardado
+// en la última sincronización: un hub reiniciado después no se nota hasta sincronizar de nuevo.
+func publishedLabel(st service.SyncStatus) string {
+	// Sin modo informado, el hub es anterior (respondió) o no se sabe qué es (caído y con un cursor bajado
+	// de un hub que no se identificaba).
+	if st.HubMode == "" && (st.HubErr == nil || (st.HubID == "" && st.Cursor > 0)) {
+		return "no se puede saber (hub anterior: no se identifica)"
+	}
+	if st.HubID == "" || st.PublishedHubID != st.HubID {
+		return "no (el próximo `kandel sync` publicará todas las memorias)"
+	}
+	return "sí, según la última sincronización (si el hub se reinició después, `kandel sync` las publica de nuevo)"
 }
 
 // minStrongTokenLen es la longitud mínima de un token razonable. `kandel config gen-token` genera 43

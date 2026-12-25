@@ -113,6 +113,10 @@ var (
 	// profundidad contra fuerza bruta sobre el token). "0" lo desactiva. Solo para `serve --sync-hub`.
 	SyncHubRate = Key{File: "sync_hub_rate", Env: "KANDEL_SYNC_HUB_RATE", Default: "120",
 		Doc: "límite de peticiones por minuto por IP del hub (rate limit); 0 desactiva; solo `serve --sync-hub`"}
+	// SyncHubMode elige dónde guarda el hub: "relay" (puente, solo en RAM) o "backup" (en hub.db). El
+	// default es backup para no cambiar las instalaciones existentes. El flag --mode tiene prioridad.
+	SyncHubMode = Key{File: "sync_hub_mode", Env: "KANDEL_SYNC_HUB_MODE", Default: HubModeBackup,
+		Doc: "modo del hub: backup (guarda en hub.db) o relay (solo en RAM, se vacía al apagarlo); solo `serve --sync-hub`"}
 	// SyncAuto habilita los disparadores automáticos de sync (push al cerrar la sesión, pull al
 	// iniciarla y push periódico del daemon). Opt-in a propósito: red en cada sesión no es para todos.
 	// Vacío/false = solo los caminos manuales (CLI/MCP). Requiere además SyncURL + SyncToken.
@@ -180,7 +184,7 @@ var (
 
 // Keys es el registro completo, en orden de aparición en el archivo generado.
 var Keys = []Key{
-	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncAuto, SyncInterval, LogDir,
+	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncHubMode, SyncAuto, SyncInterval, LogDir,
 	ConflictCutoff, ConflictTopK, ConflictFactualCutoff, ConflictTitleCutoff, ConflictMaxAttempts, NormativeThreshold, RelevanceThreshold, RelevanceLimit, ContextJournalOpen, BackfillInterval, UpdateCheck, MaintenanceInterval, InstalledAgents, ProjectMismatchWarn,
 }
 
@@ -272,6 +276,22 @@ func SyncConfigured() bool {
 // filtrar el sync_token en texto plano.
 func ValidateSyncURL(raw string) error {
 	return validateSecureURL("de sync", SyncURL.File, raw)
+}
+
+// Modos del hub reconocidos por sync_hub_mode y por `serve --sync-hub --mode`.
+const (
+	HubModeRelay  = "relay"
+	HubModeBackup = "backup"
+)
+
+// ParseHubMode normaliza el modo del hub y rechaza uno desconocido.
+func ParseHubMode(raw string) (string, error) {
+	switch mode := strings.ToLower(strings.TrimSpace(raw)); mode {
+	case HubModeRelay, HubModeBackup:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("modo del hub desconocido %q: usa %s o %s", raw, HubModeRelay, HubModeBackup)
+	}
 }
 
 // Proveedores de embeddings reconocidos por embed_provider.

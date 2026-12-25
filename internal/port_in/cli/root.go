@@ -178,8 +178,9 @@ type App struct {
 	Update ports.ReleaseChecker
 
 	// OpenHub abre el almacén del hub de sincronización bajo demanda (solo lo usa `serve
-	// --sync-hub`). Devuelve el store, una función para cerrarlo y un error. Es una fábrica para no
-	// abrir la base del hub en cada invocación de la CLI. nil si el hub no está cableado.
+	// --sync-hub` en modo backup; el modo relay no lo llama). Devuelve el store, una función para
+	// cerrarlo y un error. Es una fábrica para no abrir la base del hub en cada invocación de la CLI.
+	// nil si el hub no está cableado.
 	OpenHub func(ctx context.Context) (hub.Store, func() error, error)
 }
 

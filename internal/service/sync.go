@@ -751,11 +751,16 @@ func mergePulls(first, second PullResult) PullResult {
 
 // SyncStatus es la foto del estado del sync para diagnóstico (`kandel sync status`).
 type SyncStatus struct {
-	PendingMemories int   // mutaciones de memorias sin subir
-	PendingOther    int   // mutaciones de otras entidades (sesiones, prompts): se drenan pero no viajan
-	Cursor          int64 // último server_seq del hub aplicado aquí (0 = nunca se bajó de este hub)
-	Conflicts       int   // ediciones concurrentes pendientes de resolver
-	HubErr          error // nil si el hub respondió al ping
+	PendingMemories int    // mutaciones de memorias sin subir
+	PendingOther    int    // mutaciones de otras entidades (sesiones, prompts): se drenan pero no viajan
+	Cursor          int64  // último server_seq del hub aplicado aquí (0 = nunca se bajó de este hub)
+	Conflicts       int    // ediciones concurrentes pendientes de resolver
+	HubErr          error  // nil si el hub respondió al ping
+	HubMode         string // modo que informa el hub; vacío si es un hub anterior o no respondió
+	// HubID y PublishedHubID son lo recordado de la última sincronización (ver ports.SyncCursor): si
+	// coinciden, ese hub recibió todas las memorias de esta máquina.
+	HubID          string
+	PublishedHubID string
 }
 
 // Status reúne el estado local del sync y comprueba que el hub responda. Un hub caído no es error de
@@ -778,9 +783,10 @@ func (s *SyncService) Status(ctx context.Context) (SyncStatus, error) {
 		return st, err
 	}
 	st.Cursor = state.Cursor
+	st.HubID, st.PublishedHubID = state.HubID, state.PublishedHubID
 	if st.Conflicts, err = s.sync.CountConflicts(ctx, ""); err != nil {
 		return st, err
 	}
-	st.HubErr = s.client.Ping(ctx)
+	st.HubMode, st.HubErr = s.client.Ping(ctx)
 	return st, nil
 }
