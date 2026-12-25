@@ -30,13 +30,14 @@ const (
 type Detection struct {
 	Project string // nombre normalizado; vacío si no se pudo determinar
 	Source  Source // de dónde salió
-	Path    string // directorio que dio el nombre (raíz git o el propio dir)
-	DirName string // nombre normalizado de la carpeta raíz del proyecto (raíz git si existe, o dir)
+	Path    string // raíz de la copia de trabajo actual (raíz git o el propio dir)
+	DirName string // nombre normalizado de la carpeta raíz del proyecto (en un worktree, la del repositorio principal)
 }
 
 // Detect resuelve el proyecto de un directorio con prioridad, de la fuente más estable a la menos:
 //  1. nombre del repositorio del remoto git origin (sobrevive a renombrar la carpeta);
-//  2. basename de la raíz del repositorio git (subir hasta encontrar .git);
+//  2. basename de la raíz del repositorio git (subir hasta encontrar .git; en un worktree, la raíz
+//     del repositorio principal, para que todos compartan proyecto);
 //  3. basename del propio directorio.
 //
 // Es la ÚNICA fuente de verdad de detección de proyecto: el hook y el CLI la comparten para que
@@ -53,7 +54,7 @@ func Detect(dir string) Detection {
 		rootDir = root
 		hasGitRoot = true
 	}
-	dirName := Normalize(filepath.Base(rootDir))
+	dirName := Normalize(filepath.Base(mainRepoRoot(rootDir)))
 	if name := gitRemoteName(dir); name != "" {
 		return Detection{Project: Normalize(name), Source: SourceGitRemote, Path: rootDir, DirName: dirName}
 	}
@@ -106,6 +107,42 @@ func gitRoot(dir string) (string, bool) {
 		}
 		current = parent
 	}
+}
+
+// mainRepoRoot devuelve la raíz del repositorio principal si root es un worktree enlazado
+// (`git worktree add`); en cualquier otro caso devuelve root sin cambios. En un worktree, .git es un
+// archivo "gitdir: <ruta>" y esa ruta contiene "commondir", que apunta al .git principal. Un submódulo
+// también tiene .git como archivo, pero sin commondir: conserva su propio nombre.
+// Lee los archivos directamente para no depender del binario git.
+func mainRepoRoot(root string) string {
+	data, err := os.ReadFile(filepath.Join(root, ".git"))
+	if err != nil {
+		return root
+	}
+	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+	if !ok {
+		return root
+	}
+	gitDir = resolveFrom(root, strings.TrimSpace(gitDir))
+	data, err = os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return root
+	}
+	common := resolveFrom(gitDir, strings.TrimSpace(string(data)))
+	// Un repositorio bare no tiene carpeta de trabajo principal de la que tomar el nombre.
+	if filepath.Base(common) != ".git" {
+		return root
+	}
+	return filepath.Dir(common)
+}
+
+// resolveFrom interpreta path respecto a base, salvo que ya sea absoluta.
+func resolveFrom(base, path string) string {
+	path = filepath.FromSlash(path)
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(base, path)
 }
 
 // Worktree identifica una copia local por su raíz física, no por el nombre del remoto.
