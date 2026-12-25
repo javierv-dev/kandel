@@ -254,7 +254,7 @@ func (m *MemoryService) Save(ctx context.Context, in SaveInput) (SaveResult, err
 		if in.Type != domain.TypeJournal && dup != nil && now.Sub(dup.CreatedAt) <= m.dedupeWindow {
 			dup.DuplicateCount++
 			dup.LastSeenAt = now
-			dup.UpdatedAt = now
+			dup.UpdatedAt = laterThan(now, dup.UpdatedAt)
 			updated, err := m.memories.Update(ctx, dup.ID, *dup)
 			if err != nil {
 				return err
@@ -547,7 +547,7 @@ func (m *MemoryService) Update(ctx context.Context, id int64, in UpdateInput) (d
 		}
 		// Cuenta esta edición: revision_count es "número de veces que se actualizó" (domain.Memory).
 		o.RevisionCount++
-		o.UpdatedAt = now
+		o.UpdatedAt = laterThan(now, o.UpdatedAt)
 		if err := o.Validate(); err != nil {
 			return err
 		}
@@ -601,11 +601,11 @@ func (m *MemoryService) Delete(ctx context.Context, id int64) error {
 			return domain.ErrNotFound
 		}
 		// La misma fecha en la fila y en la mutación: con dos lecturas del reloj podrían diferir.
-		now := m.clock.Now().UTC()
-		if err := m.memories.SoftDelete(ctx, id, now); err != nil {
+		at := laterThan(m.clock.Now().UTC(), o.UpdatedAt)
+		if err := m.memories.SoftDelete(ctx, id, at); err != nil {
 			return err
 		}
-		return m.enqueue(ctx, *o, domain.SyncOpDelete, now)
+		return m.enqueue(ctx, *o, domain.SyncOpDelete, at)
 	})
 }
 

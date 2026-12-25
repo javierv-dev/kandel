@@ -134,26 +134,37 @@ func (r *SyncRepo) Ack(ctx context.Context, target string, seqs []int64) error {
 	return nil
 }
 
-// GetCursor devuelve el cursor del destino (mayor server_seq del hub ya aplicado); 0 si no hay fila.
-func (r *SyncRepo) GetCursor(ctx context.Context, target string) (int64, error) {
-	var cursor int64
+// GetCursor devuelve el estado del cursor del destino; el valor cero si no hay fila.
+func (r *SyncRepo) GetCursor(ctx context.Context, target string) (ports.SyncCursor, error) {
+	var c ports.SyncCursor
 	err := execFromCtx(ctx, r.db).QueryRowContext(ctx,
-		`SELECT cursor FROM sync_cursor WHERE target = ?`, target).Scan(&cursor)
+		`SELECT cursor, hub_id, published_hub_id FROM sync_cursor WHERE target = ?`, target).
+		Scan(&c.Cursor, &c.HubID, &c.PublishedHubID)
 	if err == sql.ErrNoRows {
-		return 0, nil
+		return ports.SyncCursor{}, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("sqlite: leer cursor: %w", err)
+		return ports.SyncCursor{}, fmt.Errorf("sqlite: leer cursor: %w", err)
 	}
-	return cursor, nil
+	return c, nil
 }
 
-// SetCursor guarda (upsert) el cursor del destino tras aplicar un Pull.
-func (r *SyncRepo) SetCursor(ctx context.Context, target string, cursor int64) error {
-	const q = `INSERT INTO sync_cursor (target, cursor) VALUES (?, ?)
-		ON CONFLICT (target) DO UPDATE SET cursor = excluded.cursor`
-	if _, err := execFromCtx(ctx, r.db).ExecContext(ctx, q, target, cursor); err != nil {
+// SetCursor guarda (upsert) el cursor del destino y su hub tras aplicar un Pull.
+func (r *SyncRepo) SetCursor(ctx context.Context, target string, cursor int64, hubID string) error {
+	const q = `INSERT INTO sync_cursor (target, cursor, hub_id) VALUES (?, ?, ?)
+		ON CONFLICT (target) DO UPDATE SET cursor = excluded.cursor, hub_id = excluded.hub_id`
+	if _, err := execFromCtx(ctx, r.db).ExecContext(ctx, q, target, cursor, hubID); err != nil {
 		return fmt.Errorf("sqlite: guardar cursor: %w", err)
+	}
+	return nil
+}
+
+// SetPublishedHubID guarda (upsert) el hub que ya recibió todas las memorias.
+func (r *SyncRepo) SetPublishedHubID(ctx context.Context, target, hubID string) error {
+	const q = `INSERT INTO sync_cursor (target, published_hub_id) VALUES (?, ?)
+		ON CONFLICT (target) DO UPDATE SET published_hub_id = excluded.published_hub_id`
+	if _, err := execFromCtx(ctx, r.db).ExecContext(ctx, q, target, hubID); err != nil {
+		return fmt.Errorf("sqlite: guardar hub publicado: %w", err)
 	}
 	return nil
 }

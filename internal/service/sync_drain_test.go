@@ -75,7 +75,7 @@ func TestPullNoSpuriousConflictOnEcho(t *testing.T) {
 		t.Errorf("no debe quedar nada en la bandeja de conflictos: %+v", q.conflicts)
 	}
 	// El cursor avanza igual.
-	if got, _ := q.GetCursor(ctx, "remote"); got != 3 {
-		t.Errorf("el cursor debe avanzar a 3, fue %d", got)
+	if got, _ := q.GetCursor(ctx, "remote"); got.Cursor != 3 {
+		t.Errorf("el cursor debe avanzar a 3, fue %d", got.Cursor)
 	}
 }

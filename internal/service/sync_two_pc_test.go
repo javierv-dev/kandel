@@ -2,6 +2,8 @@ package service_test
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -43,17 +45,32 @@ func (downEmbedder) Model() string   { return "test" }
 
 // testHub es un hub real por HTTP cuyo almacén se puede vaciar sin cambiar de URL.
 type testHub struct {
-	t       *testing.T
-	url     string
-	handler atomic.Value // http.Handler
+	t         *testing.T
+	url       string
+	path      string       // hub.db del almacén vigente tras el último wipe
+	handler   atomic.Value // http.HandlerFunc
+	intercept atomic.Value // interceptor
+	posts     atomic.Int32 // subidas recibidas
 }
+
+// interceptor deja que una prueba altere lo que el hub recibe o responde; serve atiende la petición.
+type interceptor func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc)
+
+func passthrough(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) { serve(w, r) }
 
 func newTestHub(t *testing.T) *testHub {
 	t.Helper()
 	h := &testHub{t: t}
 	h.wipe()
+	h.intercept.Store(interceptor(passthrough))
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.handler.Load().(http.HandlerFunc)(w, r)
+	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.handler.Load().(http.Handler).ServeHTTP(w, r)
+		if r.Method == http.MethodPost {
+			h.posts.Add(1)
+		}
+		h.intercept.Load().(interceptor)(w, r, serve)
 	}))
 	t.Cleanup(srv.Close)
 	h.url = srv.URL
@@ -63,12 +80,66 @@ func newTestHub(t *testing.T) *testHub {
 // wipe cambia el almacén por uno vacío, como un hub que pierde su base al reiniciar.
 func (h *testHub) wipe() {
 	h.t.Helper()
-	store, err := sqlite.OpenHubStore(context.Background(), filepath.Join(h.t.TempDir(), "hub.db"))
+	path, handler := h.emptyStore()
+	h.path = path
+	h.handler.Store(handler)
+}
+
+func (h *testHub) emptyStore() (string, http.HandlerFunc) {
+	h.t.Helper()
+	path := filepath.Join(h.t.TempDir(), "hub.db")
+	store, err := sqlite.OpenHubStore(context.Background(), path)
 	if err != nil {
 		h.t.Fatalf("OpenHubStore: %v", err)
 	}
 	h.t.Cleanup(func() { store.Close() })
-	h.handler.Store(http.HandlerFunc(hub.Handler(store).ServeHTTP))
+	return path, hub.Handler(store).ServeHTTP
+}
+
+// wipeBefore vacía el hub justo antes de la n-ésima petición con ese método: un reinicio a medias.
+func (h *testHub) wipeBefore(method string, n int32) {
+	h.t.Helper()
+	_, fresh := h.emptyStore()
+	var seen atomic.Int32
+	h.intercept.Store(interceptor(func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		if r.Method == method && seen.Add(1) == n {
+			h.handler.Store(fresh)
+		}
+		serve(w, r)
+	}))
+}
+
+// rollback borra las filas sin cambiar el hub_id, como un hub.db antiguo puesto a mano.
+func (h *testHub) rollback() {
+	h.t.Helper()
+	db, err := sql.Open("sqlite", h.path)
+	if err != nil {
+		h.t.Fatalf("abrir hub.db: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DELETE FROM hub_changes`); err != nil {
+		h.t.Fatalf("vaciar filas: %v", err)
+	}
+}
+
+// legacy imita un hub anterior a hub_id: ignora el parámetro y no lo responde.
+func (h *testHub) legacy() { h.intercept.Store(h.asLegacy()) }
+
+func (h *testHub) asLegacy() interceptor {
+	return func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		q := r.URL.Query()
+		q.Del("hub_id")
+		r.URL.RawQuery = q.Encode()
+		rec := httptest.NewRecorder()
+		serve(rec, r)
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			h.t.Errorf("respuesta del hub: %v", err)
+		}
+		delete(body, "hub_id")
+		w.WriteHeader(rec.Code)
+		_ = json.NewEncoder(w).Encode(body)
+	}
 }
 
 // testPC es una instalación completa: base SQLite real, servicio de memorias y sync por HTTP.
@@ -96,6 +167,7 @@ func newTestPC(t *testing.T, h *testHub, now time.Time) *testPC {
 	pc.memories = service.NewMemoryService(pc.repo, pc.syncRepo, pc.uow, pc.clock, downEmbedder{}, sqlite.NewVectorIndex(db))
 	pc.sync = service.NewSyncService(pc.syncRepo, httpsync.NewClient(h.url), pc.repo, pc.uow, testHubToken,
 		service.WithSyncHubURL(h.url))
+	pc.sync.SetNow(pc.clock.Now)
 	return pc
 }
 
@@ -257,4 +329,324 @@ func TestChoqueConColaLarga(t *testing.T) {
 	if got := b.live(m.SyncID); got.Content != "edición local en B" {
 		t.Errorf("la edición pendiente de B se pisó sin avisar: %q", got.Content)
 	}
+}
+
+// snapshot devuelve las memorias vivas por sync_id. Comparar dos fotos detecta a la vez filas que
+// faltan, contenido distinto y borrados que no llegaron.
+func (pc *testPC) snapshot() map[string]string {
+	pc.t.Helper()
+	out := map[string]string{}
+	after := ""
+	for {
+		page, err := pc.repo.ListForSync(context.Background(), after, 500)
+		if err != nil {
+			pc.t.Fatalf("ListForSync: %v", err)
+		}
+		if len(page) == 0 {
+			return out
+		}
+		for _, m := range page {
+			after = m.SyncID
+			if !m.IsDeleted() {
+				out[m.SyncID] = m.Title + " | " + m.Content
+			}
+		}
+	}
+}
+
+func assertSamePCs(t *testing.T, a, b *testPC) {
+	t.Helper()
+	left, right := a.snapshot(), b.snapshot()
+	for id, got := range left {
+		if right[id] != got {
+			t.Errorf("A tiene %q (%s) y B tiene %q", got, id, right[id])
+		}
+	}
+	for id, got := range right {
+		if _, ok := left[id]; !ok {
+			t.Errorf("B tiene %q (%s) y A no", got, id)
+		}
+	}
+}
+
+// insertUnqueued guarda una memoria sin encolarla, como las anteriores a la cola o ya purgadas.
+func (pc *testPC) insertUnqueued(syncID string) {
+	pc.t.Helper()
+	if _, err := pc.repo.Add(context.Background(), domain.Memory{
+		SyncID: syncID, Project: "proj", Type: domain.TypeDiscovery, Scope: domain.ScopeProject,
+		Title: syncID, Content: "contenido de " + syncID, CreatedAt: pc.clock.now, UpdatedAt: pc.clock.now,
+	}); err != nil {
+		pc.t.Fatalf("Add %q: %v", syncID, err)
+	}
+}
+
+// TestHubVaciadoYRepobladoNoPasaInadvertido (P1): si otra PC republica antes, el cursor viejo ya no
+// supera al del hub; sin identificador se perdían filas sin aviso.
+func TestHubVaciadoYRepobladoNoPasaInadvertido(t *testing.T) {
+	h := newTestHub(t)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	a.save("primera de A")
+	a.save("segunda de A")
+	a.syncNow() // A queda con cursor 2
+
+	h.wipe()
+	for _, title := range []string{"primera de B", "segunda de B", "tercera de B"} {
+		b.save(title)
+	}
+	b.syncNow()
+
+	rep := a.syncNow()
+	if rep.Pull.Applied != 3 {
+		t.Errorf("A debía recibir las 3 memorias de B, recibió %d", rep.Pull.Applied)
+	}
+	b.syncNow()
+	assertSamePCs(t, a, b)
+}
+
+// TestAutoPullPrevioNoImpidePublicarLasAntiguas (P2): el AutoPull mueve el cursor, así que "cursor 0"
+// ya no sirve para saber si falta la primera publicación.
+func TestAutoPullPrevioNoImpidePublicarLasAntiguas(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	b.save("ya publicada por B")
+	b.syncNow()
+	a.insertUnqueued("antigua-1")
+	a.insertUnqueued("antigua-2")
+
+	if _, _, err := a.sync.AutoPull(ctx); err != nil {
+		t.Fatalf("AutoPull: %v", err)
+	}
+	a.syncNow()
+	b.syncNow()
+	assertSamePCs(t, a, b)
+}
+
+// forgetHubID deja el cursor como lo tenía una base v10: sin hub_id ni marca de publicado.
+func (pc *testPC) forgetHubID() {
+	pc.t.Helper()
+	ctx, key := context.Background(), pc.sync.CursorKey()
+	state, err := pc.syncRepo.GetCursor(ctx, key)
+	if err != nil || state.Cursor == 0 {
+		pc.t.Fatalf("hacía falta un cursor mayor que 0: %+v, %v", state, err)
+	}
+	if err := pc.syncRepo.SetCursor(ctx, key, state.Cursor, ""); err != nil {
+		pc.t.Fatalf("SetCursor: %v", err)
+	}
+	if err := pc.syncRepo.SetPublishedHubID(ctx, key, ""); err != nil {
+		pc.t.Fatalf("SetPublishedHubID: %v", err)
+	}
+}
+
+func assertFull(t *testing.T, rep service.SyncReport, reason string, pushed int) {
+	t.Helper()
+	if rep.FullReason != reason || rep.FullPushed != pushed {
+		t.Errorf("reposición: %q con %d, se esperaba %q con %d", rep.FullReason, rep.FullPushed, reason, pushed)
+	}
+}
+
+const (
+	firstSync = "primer sync con este hub"
+	hubLost   = "el hub perdió su historial"
+)
+
+// manyRows supera la página de bajada y el lote de subida (500).
+const manyRows = 600
+
+// TestSegundoSyncSinCambiosNoRepublica incluye una PC sin memorias: no viaja ningún lote y aun así el
+// hub debe quedar dado por publicado con el hub_id que informó la bajada.
+func TestSegundoSyncSinCambiosNoRepublica(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t)
+	empty := newTestPC(t, h, twoPCStart)
+	assertFull(t, empty.syncNow(), firstSync, 0)
+	assertFull(t, empty.syncNow(), "", 0)
+
+	a := newTestPC(t, h, twoPCStart)
+	a.save("única")
+	a.syncNow()
+	posts := h.posts.Load()
+	assertFull(t, a.syncNow(), "", 0)
+	if _, _, err := a.sync.AutoPull(ctx); err != nil {
+		t.Fatalf("AutoPull: %v", err)
+	}
+	if got := h.posts.Load(); got != posts {
+		t.Errorf("sin cambios no debía subir nada: %d subida(s) de más", got-posts)
+	}
+}
+
+// TestHubReiniciadoEntrePaginasDeBajada: un sync de solo bajada ve el cambio de hub y no publica; la
+// siguiente sincronización completa debe hacerlo.
+func TestHubReiniciadoEntrePaginasDeBajada(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	b.save("propia de B")
+	b.syncNow()
+	for i := range manyRows {
+		a.insertUnqueued(fmt.Sprintf("a-%03d", i))
+	}
+	a.syncNow()
+
+	h.wipeBefore(http.MethodGet, 2)
+	rep, err := b.sync.Sync(ctx, service.SyncOptions{Pull: true})
+	if err != nil {
+		t.Fatalf("Sync de bajada: %v", err)
+	}
+	if !rep.Pull.HubReset {
+		t.Errorf("el cambio de hub entre páginas debía informarse: %+v", rep.Pull)
+	}
+	assertFull(t, rep, "", 0)
+
+	assertFull(t, b.syncNow(), hubLost, 501) // la primera página y la propia
+	a.syncNow()
+	b.syncNow()
+	assertSamePCs(t, a, b)
+	if got := len(b.snapshot()); got != manyRows+1 {
+		t.Errorf("B debía acabar con %d memorias, tiene %d", manyRows+1, got)
+	}
+}
+
+// TestHubReiniciadoEntreLotesDePublicacion: con los lotes repartidos entre dos hubs no se puede dar
+// nada por publicado.
+func TestHubReiniciadoEntreLotesDePublicacion(t *testing.T) {
+	h := newTestHub(t)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	for i := range manyRows {
+		a.insertUnqueued(fmt.Sprintf("a-%03d", i))
+	}
+
+	h.wipeBefore(http.MethodPost, 2)
+	assertFull(t, a.syncNow(), firstSync, manyRows)
+	assertFull(t, a.syncNow(), firstSync, manyRows)
+	assertFull(t, a.syncNow(), "", 0)
+
+	b.syncNow()
+	assertSamePCs(t, a, b)
+}
+
+func TestClienteNuevoConHubAntiguo(t *testing.T) {
+	h := newTestHub(t)
+	h.legacy()
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	a.insertUnqueued("antigua")
+
+	rep := a.syncNow()
+	assertFull(t, rep, firstSync, 1)
+	if rep.Pull.HubID != "" {
+		t.Fatalf("el hub de la prueba no debía identificarse: %q", rep.Pull.HubID)
+	}
+	b.save("de B")
+	b.syncNow()
+	assertFull(t, a.syncNow(), "", 0)
+	assertSamePCs(t, a, b)
+
+	h.wipe()
+	rep = a.syncNow()
+	assertFull(t, rep, hubLost, 2)
+	if !rep.Pull.HubReset {
+		t.Errorf("el cursor por delante debía detectarse: %+v", rep.Pull)
+	}
+}
+
+// TestClienteActualizadoBajaDesdeCero: un cursor de v10 no dice de qué hub es. Si el hub cambió, seguir
+// desde él perdería filas; y bajar de nuevo no significa que el hub perdiera su historial.
+func TestClienteActualizadoBajaDesdeCero(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	a.save("primera de A")
+	a.save("segunda de A")
+	a.syncNow()
+	a.forgetHubID()
+
+	rep := a.syncNow() // mismo hub
+	assertFull(t, rep, firstSync, 2)
+	if rep.Pull.HubReset || rep.Pull.Applied != 0 {
+		t.Errorf("volver a bajar es idempotente y no es una pérdida: %+v", rep.Pull)
+	}
+
+	a.forgetHubID()
+	h.wipe()
+	for _, title := range []string{"primera de B", "segunda de B", "tercera de B"} {
+		b.save(title)
+	}
+	b.syncNow()
+
+	pull, _, err := a.sync.AutoPull(ctx)
+	if err != nil {
+		t.Fatalf("AutoPull: %v", err)
+	}
+	if pull.HubReset || pull.Applied != 3 {
+		t.Errorf("debía recibir las 3 sin informar pérdida: %+v", pull)
+	}
+	b.syncNow()
+	assertSamePCs(t, a, b)
+}
+
+// TestHubRetrocedidoConElMismoIDSeRepone: el identificador no cambia, así que solo el cursor lo delata.
+// Vale aunque lo note un sync de solo bajada.
+func TestHubRetrocedidoConElMismoIDSeRepone(t *testing.T) {
+	h := newTestHub(t)
+	a := newTestPC(t, h, twoPCStart)
+	a.insertUnqueued("antigua")
+	a.syncNow()
+
+	h.rollback()
+	rep, err := a.sync.Sync(context.Background(), service.SyncOptions{Pull: true})
+	if err != nil {
+		t.Fatalf("Sync de bajada: %v", err)
+	}
+	if !rep.Pull.HubReset {
+		t.Fatalf("el retroceso debía detectarse: %+v", rep.Pull)
+	}
+	assertFull(t, a.syncNow(), firstSync, 1)
+}
+
+// TestSyncCompletoInterrumpidoSeRepite: --full falla al publicar y el siguiente sync normal lo termina.
+func TestSyncCompletoInterrumpidoSeRepite(t *testing.T) {
+	h := newTestHub(t)
+	a := newTestPC(t, h, twoPCStart)
+	a.insertUnqueued("antigua")
+	a.syncNow()
+
+	h.intercept.Store(interceptor(func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		serve(w, r)
+	}))
+	if _, err := a.sync.Sync(context.Background(), service.SyncOptions{Full: true}); err == nil {
+		t.Fatal("la subida rechazada debía dar error")
+	}
+	h.intercept.Store(interceptor(passthrough))
+	assertFull(t, a.syncNow(), firstSync, 1)
+}
+
+// TestHubAntiguoReintentaLaPublicacionFallida: sin hub_id la única señal de reintento es el cursor 0, y
+// la bajada previa a publicar no debe borrarla.
+func TestHubAntiguoReintentaLaPublicacionFallida(t *testing.T) {
+	h := newTestHub(t)
+	h.legacy()
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	b.save("ya publicada por B")
+	b.syncNow()
+	a.insertUnqueued("antigua")
+
+	legacy := h.asLegacy()
+	h.intercept.Store(interceptor(func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		legacy(w, r, serve)
+	}))
+	if _, err := a.sync.Sync(context.Background(), service.SyncOptions{Push: true, Pull: true}); err == nil {
+		t.Fatal("la subida rechazada debía dar error")
+	}
+	h.legacy()
+	assertFull(t, a.syncNow(), firstSync, 2)
+	b.syncNow()
+	assertSamePCs(t, a, b)
 }

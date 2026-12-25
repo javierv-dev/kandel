@@ -62,6 +62,9 @@ type Page struct {
 // server_seq por (ns, token). Las implementaciones deben serializar las escrituras por (ns, token)
 // para que el bump de server_seq sea consistente.
 type Store interface {
+	// ID identifica este almacén. Se conserva mientras se conserve su historial y es distinto en
+	// cualquier otra base: así el cliente sabe si su cursor pertenece a este hub.
+	ID() string
 	// Apply aplica un lote de filas con LWW por UpdatedAt: cada fila reemplaza a la guardada solo si
 	// es estrictamente más nueva, y en ese caso bumpea server_seq. Filas más viejas o iguales se
 	// ignoran.
@@ -155,6 +158,8 @@ type sinceResponse struct {
 	// igual página a página entre syncs).
 	More  bool `json:"more,omitempty"`
 	Reset bool `json:"reset,omitempty"`
+	// HubID es el identificador del almacén que sirvió la página.
+	HubID string `json:"hub_id,omitempty"`
 }
 
 // handleHealth responde 200 sin tocar el store ni pedir token: solo confirma que el proceso está vivo.
@@ -199,7 +204,7 @@ func handleApply(store Store, o handlerOptions) http.HandlerFunc {
 			internalError(w, o, "apply", err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "received": len(changes)})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "received": len(changes), "hub_id": store.ID()})
 	}
 }
 
@@ -222,7 +227,8 @@ func validateChange(wc wireChange) error {
 	return nil
 }
 
-// handleSince sirve una página de filas con server_seq > cursor (GET .../changes?since=&limit=).
+// handleSince sirve una página de filas con server_seq > cursor (GET .../changes?since=&limit=&hub_id=).
+// Si el cliente dice conocer otro hub_id, su cursor no es de este almacén: se sirve desde 0 con reset.
 func handleSince(store Store, o handlerOptions) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ns, token, ok := route(w, r)
@@ -248,6 +254,12 @@ func handleSince(store Store, o handlerOptions) http.HandlerFunc {
 			}
 			limit = min(n, MaxPageLimit)
 		}
+		// Sin hub_id (cliente antiguo) solo queda la detección por cursor que hace el Store.
+		known := q.Get("hub_id")
+		foreign := known != "" && known != store.ID()
+		if foreign {
+			cursor = 0
+		}
 		page, err := store.Since(r.Context(), ns, token, cursor, limit)
 		if err != nil {
 			internalError(w, o, "since", err)
@@ -257,7 +269,8 @@ func handleSince(store Store, o handlerOptions) http.HandlerFunc {
 			Changes: make([]wireChange, len(page.Changes)),
 			Cursor:  page.Cursor,
 			More:    page.More,
-			Reset:   page.Reset,
+			Reset:   page.Reset || foreign,
+			HubID:   store.ID(),
 		}
 		for i, ch := range page.Changes {
 			resp.Changes[i] = wireChange{

@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"sync"
 	"time"
@@ -17,12 +19,13 @@ import (
 // depender del formato de texto.
 type HubStore struct {
 	db   *sql.DB
+	id   string     // hub_id persistido en hub_meta
 	keys keyedMutex // serializa escrituras por (ns, token) para que el bump de server_seq sea consistente
 }
 
 var _ hub.Store = (*HubStore)(nil)
 
-// hubSchema crea la tabla de filas del hub. Genérica: no conoce qué es una memoria ni una skill.
+// hubSchema crea las tablas del hub. Genéricas: no conocen qué es una memoria ni una skill.
 const hubSchema = `
 CREATE TABLE IF NOT EXISTS hub_changes (
     ns          TEXT    NOT NULL,
@@ -37,6 +40,10 @@ CREATE TABLE IF NOT EXISTS hub_changes (
     PRIMARY KEY (ns, token, key)
 );
 CREATE INDEX IF NOT EXISTS idx_hub_changes_seq ON hub_changes (ns, token, server_seq);
+CREATE TABLE IF NOT EXISTS hub_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 `
 
 // OpenHubStore abre (o crea) la base de datos del hub en la ruta dada, aplica los PRAGMA y crea el
@@ -57,8 +64,34 @@ func OpenHubStore(ctx context.Context, path string) (*HubStore, error) {
 		sqldb.Close()
 		return nil, fmt.Errorf("hubstore: crear esquema: %w", err)
 	}
-	return &HubStore{db: sqldb}, nil
+	id, err := loadHubID(ctx, sqldb)
+	if err != nil {
+		sqldb.Close()
+		return nil, err
+	}
+	return &HubStore{db: sqldb, id: id}, nil
 }
+
+// loadHubID devuelve el identificador de la base y lo crea la primera vez (también en un hub.db
+// anterior a hub_meta). Inserta y luego lee para que dos aperturas simultáneas obtengan el mismo.
+func loadHubID(ctx context.Context, db *sql.DB) (string, error) {
+	raw := make([]byte, 16) // 128 bits
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("hubstore: generar hub_id: %w", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO hub_meta (key, value) VALUES ('hub_id', ?)`, hex.EncodeToString(raw)); err != nil {
+		return "", fmt.Errorf("hubstore: guardar hub_id: %w", err)
+	}
+	var id string
+	if err := db.QueryRowContext(ctx, `SELECT value FROM hub_meta WHERE key = 'hub_id'`).Scan(&id); err != nil {
+		return "", fmt.Errorf("hubstore: leer hub_id: %w", err)
+	}
+	return id, nil
+}
+
+// ID devuelve el hub_id de la base.
+func (s *HubStore) ID() string { return s.id }
 
 // Close cierra la conexión subyacente.
 func (s *HubStore) Close() error { return s.db.Close() }

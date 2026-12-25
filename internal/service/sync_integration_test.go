@@ -18,16 +18,16 @@ type tokenCapturingClient struct {
 	pushedRows  int
 }
 
-func (c *tokenCapturingClient) Push(_ context.Context, _, token string, changes []ports.Change) error {
+func (c *tokenCapturingClient) Push(_ context.Context, _, token string, changes []ports.Change) (string, error) {
 	c.pushedToken = token
 	c.pushedRows += len(changes)
-	return nil
+	return "", nil
 }
 
 func (c *tokenCapturingClient) Ping(context.Context) error { return nil }
 
-func (c *tokenCapturingClient) Pull(_ context.Context, _, _ string, cursor int64) ([]ports.Change, int64, error) {
-	return nil, cursor, nil
+func (c *tokenCapturingClient) Pull(_ context.Context, _, _ string, cursor int64, _ string) (ports.PullResponse, error) {
+	return ports.PullResponse{Cursor: cursor}, nil
 }
 
 // TestPushDrainsQueueWhenHubTokenDiffersFromQueueTarget es la regresión del bug de conflación

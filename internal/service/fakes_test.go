@@ -44,10 +44,11 @@ func (f *fakeSync) CountPending(context.Context, string) (map[domain.SyncEntity]
 func (f *fakeSync) PendingMemoryKeys(context.Context, string) (map[string]bool, error) {
 	return nil, nil
 }
-func (f *fakeSync) GetCursor(context.Context, string) (int64, error) {
-	return 0, nil
+func (f *fakeSync) GetCursor(context.Context, string) (ports.SyncCursor, error) {
+	return ports.SyncCursor{}, nil
 }
-func (f *fakeSync) SetCursor(context.Context, string, int64) error { return nil }
+func (f *fakeSync) SetCursor(context.Context, string, int64, string) error  { return nil }
+func (f *fakeSync) SetPublishedHubID(context.Context, string, string) error { return nil }
 func (f *fakeSync) RecordConflict(context.Context, domain.SyncConflict) error {
 	return nil
 }

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -84,7 +85,7 @@ func TestPullDeleteSobreBorradaEsNoOp(t *testing.T) {
 func TestPullDetectaHubReset(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSync()
-	q.SetCursor(ctx, "remote", 9)
+	q.SetCursor(ctx, "remote", 9, "")
 	// El hub devuelve un cursor MENOR que el enviado: perdió su historial.
 	res, err := newSyncService(q, &fakeClient{pullCursor: 3}, newFakeObs()).Pull(ctx)
 	if err != nil {
@@ -93,8 +94,8 @@ func TestPullDetectaHubReset(t *testing.T) {
 	if !res.HubReset {
 		t.Fatalf("cursor devuelto < enviado debe marcar HubReset: %+v", res)
 	}
-	if got, _ := q.GetCursor(ctx, "remote"); got != 3 {
-		t.Errorf("el cursor debe realinearse al del hub (3), quedó %d", got)
+	if got, _ := q.GetCursor(ctx, "remote"); got.Cursor != 3 {
+		t.Errorf("el cursor debe realinearse al del hub (3), quedó %d", got.Cursor)
 	}
 }
 
@@ -135,7 +136,7 @@ func TestSyncConCursorNoRepone(t *testing.T) {
 	obs := newFakeObs()
 	obs.Add(ctx, domain.Memory{SyncID: "mem-a", Type: domain.TypeDecision, Scope: domain.ScopeProject, Title: "viva", Content: "c", UpdatedAt: time.Unix(1700000000, 0).UTC()})
 	q := newQueueSync()
-	q.SetCursor(ctx, "remote", 5)
+	q.SetCursor(ctx, "remote", 5, "")
 	client := &fakeClient{pullCursor: 5}
 
 	rep, err := newSyncService(q, client, obs).Sync(ctx, SyncOptions{Push: true, Pull: true})
@@ -152,7 +153,7 @@ func TestSyncHubResetRepone(t *testing.T) {
 	obs := newFakeObs()
 	obs.Add(ctx, domain.Memory{SyncID: "mem-a", Type: domain.TypeDecision, Scope: domain.ScopeProject, Title: "viva", Content: "c", UpdatedAt: time.Unix(1700000000, 0).UTC()})
 	q := newQueueSync()
-	q.SetCursor(ctx, "remote", 40)
+	q.SetCursor(ctx, "remote", 40, "")
 	client := &fakeClient{pullCursor: 0} // hub vacío: perdió todo
 
 	rep, err := newSyncService(q, client, obs).Sync(ctx, SyncOptions{Push: true, Pull: true})
@@ -167,7 +168,7 @@ func TestSyncHubResetRepone(t *testing.T) {
 func TestSyncFullReiniciaCursor(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSync()
-	q.SetCursor(ctx, "remote", 7)
+	q.SetCursor(ctx, "remote", 7, "")
 	client := &fakeClient{pullCursor: 7}
 
 	rep, err := newSyncService(q, client, newFakeObs()).Sync(ctx, SyncOptions{Full: true})
@@ -204,7 +205,7 @@ func TestStatusInformaPendientesYHub(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSync(memMutation(1, "mem-a"), memMutation(2, "mem-b"),
 		domain.SyncMutation{Seq: 3, TargetKey: "remote", Entity: domain.SyncEntityPrompt, EntityKey: "p"})
-	q.SetCursor(ctx, "remote", 12)
+	q.SetCursor(ctx, "remote", 12, "")
 	client := &fakeClient{pingErr: errors.New("sin conexión")}
 
 	st, err := newSyncService(q, client, newFakeObs()).Status(ctx)
@@ -216,5 +217,74 @@ func TestStatusInformaPendientesYHub(t *testing.T) {
 	}
 	if st.HubErr == nil {
 		t.Error("un hub que no responde debe informarse en HubErr")
+	}
+}
+
+// scriptedClient responde cada Pull y cada Push con lo que la prueba programó, en orden.
+type scriptedClient struct {
+	fakeClient
+	pulls   []ports.PullResponse
+	pushIDs []string
+}
+
+func (c *scriptedClient) Pull(context.Context, string, string, int64, string) (ports.PullResponse, error) {
+	res := c.pulls[0]
+	if len(c.pulls) > 1 {
+		c.pulls = c.pulls[1:]
+	}
+	return res, nil
+}
+
+func (c *scriptedClient) Push(context.Context, string, string, []ports.Change) (string, error) {
+	id := c.pushIDs[0]
+	c.pushIDs = c.pushIDs[1:]
+	return id, nil
+}
+
+func TestFullPushSoloAnotaElHubSiTodosLosLotesCoinciden(t *testing.T) {
+	ctx := context.Background()
+	obs := newFakeObs()
+	for i := range fullPushPage + 1 { // dos lotes
+		obs.Add(ctx, domain.Memory{SyncID: fmt.Sprintf("mem-%04d", i), Type: domain.TypeDecision, Scope: domain.ScopeProject, Title: "t", Content: "c", UpdatedAt: time.Unix(1700000000, 0).UTC()})
+	}
+	for name, tc := range map[string]struct {
+		ids  []string
+		want string
+	}{
+		"mismo hub":         {[]string{"h1", "h1"}, "h1"},
+		"cambia de hub":     {[]string{"h1", "h2"}, ""},
+		"primero sin ident": {[]string{"", "h1"}, ""},
+		"último sin ident":  {[]string{"h1", ""}, ""},
+	} {
+		q := newQueueSync()
+		if _, err := newSyncService(q, &scriptedClient{pushIDs: tc.ids}, obs).FullPush(ctx, "h1"); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := q.cursors["remote"].PublishedHubID; got != tc.want {
+			t.Errorf("%s: publicado %q, se esperaba %q", name, got, tc.want)
+		}
+	}
+}
+
+// TestSyncSumaLasDosBajadas: lo que informa la segunda no debe tapar lo de la primera.
+func TestSyncSumaLasDosBajadas(t *testing.T) {
+	ctx := context.Background()
+	remote := func(id string) ports.Change {
+		return changeFor(domain.Memory{SyncID: id, Type: domain.TypeDiscovery, Scope: domain.ScopeProject, Title: id, Content: "c", UpdatedAt: time.Unix(1700000000, 0).UTC()})
+	}
+	client := &scriptedClient{
+		pushIDs: []string{"h1"},
+		pulls: []ports.PullResponse{
+			{Changes: []ports.Change{remote("mem-a")}, Cursor: 1, HubID: "h1"},
+			{Changes: []ports.Change{remote("mem-b")}, Cursor: 2, HubID: "h1"},
+		},
+	}
+
+	rep, err := newSyncService(newQueueSync(), client, newFakeObs()).Sync(ctx, SyncOptions{Push: true, Pull: true})
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if rep.Pull.Applied != 2 || rep.Pull.NewCursor != 2 {
+		t.Errorf("se esperaban 2 aplicadas y cursor 2: %+v", rep.Pull)
 	}
 }

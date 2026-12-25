@@ -231,3 +231,58 @@ func TestHubStoreSinceCursorPorDelanteMarcaReset(t *testing.T) {
 		t.Fatalf("hub vacío con cursor 7 debe marcar Reset con cursor 0: %+v", page)
 	}
 }
+
+func TestHubStoreIDEstableYPropio(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "hub.db")
+	open := func(p string) string {
+		t.Helper()
+		s, err := OpenHubStore(ctx, p)
+		if err != nil {
+			t.Fatalf("OpenHubStore: %v", err)
+		}
+		defer s.Close()
+		return s.ID()
+	}
+
+	first := open(path)
+	if len(first) != 32 {
+		t.Fatalf("se esperaban 128 bits en hexadecimal, fue %q", first)
+	}
+	if again := open(path); again != first {
+		t.Errorf("el hub_id debe conservarse al reabrir: %q y %q", first, again)
+	}
+	if other := open(filepath.Join(t.TempDir(), "hub.db")); other == first {
+		t.Errorf("dos bases distintas no pueden compartir hub_id: %q", other)
+	}
+}
+
+// TestHubStoreCreaElIDEnUnaBaseAnterior: un hub.db sin hub_meta recibe su identificador sin perder filas.
+func TestHubStoreCreaElIDEnUnaBaseAnterior(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "hub.db")
+	old, err := OpenHubStore(ctx, path)
+	if err != nil {
+		t.Fatalf("OpenHubStore: %v", err)
+	}
+	if err := old.Apply(ctx, "memory", "tok", []hub.Change{hubChange("a", time.Unix(1700000000, 0))}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if _, err := old.db.ExecContext(ctx, `DROP TABLE hub_meta`); err != nil {
+		t.Fatalf("quitar hub_meta: %v", err)
+	}
+	old.Close()
+
+	s, err := OpenHubStore(ctx, path)
+	if err != nil {
+		t.Fatalf("OpenHubStore sobre la base anterior: %v", err)
+	}
+	defer s.Close()
+	if s.ID() == "" {
+		t.Error("la base anterior debía recibir un hub_id")
+	}
+	page, err := s.Since(ctx, "memory", "tok", 0, 0)
+	if err != nil || len(page.Changes) != 1 {
+		t.Errorf("las filas previas deben conservarse: %+v, %v", page, err)
+	}
+}
