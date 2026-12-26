@@ -68,6 +68,16 @@ func (configCmd) Run(_ context.Context, args []string, app *App) error {
 				return err
 			}
 		}
+		if k.File == config.SyncHubBackupInterval.File && args[2] != "" {
+			if _, err := config.ParseHubBackupInterval(args[2]); err != nil {
+				return err
+			}
+		}
+		if k.File == config.SyncHubBackupKeep.File && args[2] != "" {
+			if _, err := config.ParseHubBackupKeep(args[2]); err != nil {
+				return err
+			}
+		}
 		if k.File == config.EmbedProvider.File && args[2] != "" {
 			if err := config.ValidateEmbedProvider(args[2]); err != nil {
 				return err

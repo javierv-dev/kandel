@@ -20,7 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Key describe una opción configurable de kandel. El mismo valor sirve para resolverla (File+Env) y
@@ -117,6 +119,14 @@ var (
 	// default es backup para no cambiar las instalaciones existentes. El flag --mode tiene prioridad.
 	SyncHubMode = Key{File: "sync_hub_mode", Env: "KANDEL_SYNC_HUB_MODE", Default: HubModeBackup,
 		Doc: "modo del hub: backup (guarda en hub.db) o relay (solo en RAM, se vacía al apagarlo); solo `serve --sync-hub`"}
+	// SyncHubBackupDir, SyncHubBackupInterval y SyncHubBackupKeep gobiernan las copias con fecha de
+	// hub.db. Solo en modo backup: en relay no hay nada en disco que copiar.
+	SyncHubBackupDir = Key{File: "sync_hub_backup_dir", Env: "KANDEL_SYNC_HUB_BACKUP_DIR", Default: "",
+		Doc: "carpeta de las copias con fecha del hub; vacío = <datos>/hub-backups; la usan `serve --sync-hub` (modo backup) y `kandel hub backup`"}
+	SyncHubBackupInterval = Key{File: "sync_hub_backup_interval", Env: "KANDEL_SYNC_HUB_BACKUP_INTERVAL", Default: "24h",
+		Doc: "cada cuánto copia el hub su base (p. ej. 12h, 24h); 0 desactiva; solo `serve --sync-hub` en modo backup"}
+	SyncHubBackupKeep = Key{File: "sync_hub_backup_keep", Env: "KANDEL_SYNC_HUB_BACKUP_KEEP", Default: "14",
+		Doc: "cuántas copias con fecha se conservan (mínimo 1); solo `serve --sync-hub` en modo backup"}
 	// SyncAuto habilita los disparadores automáticos de sync (push al cerrar la sesión, pull al
 	// iniciarla y sincronización periódica del daemon). Opt-in a propósito: red en cada sesión no es para todos.
 	// Vacío/false = solo los caminos manuales (CLI/MCP). Requiere además SyncURL + SyncToken.
@@ -184,7 +194,7 @@ var (
 
 // Keys es el registro completo, en orden de aparición en el archivo generado.
 var Keys = []Key{
-	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncHubMode, SyncAuto, SyncInterval, LogDir,
+	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncHubMode, SyncHubBackupDir, SyncHubBackupInterval, SyncHubBackupKeep, SyncAuto, SyncInterval, LogDir,
 	ConflictCutoff, ConflictTopK, ConflictFactualCutoff, ConflictTitleCutoff, ConflictMaxAttempts, NormativeThreshold, RelevanceThreshold, RelevanceLimit, ContextJournalOpen, BackfillInterval, UpdateCheck, MaintenanceInterval, InstalledAgents, ProjectMismatchWarn,
 }
 
@@ -292,6 +302,43 @@ func ParseHubMode(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("modo del hub desconocido %q: usa %s o %s", raw, HubModeRelay, HubModeBackup)
 	}
+}
+
+// HubBackupDir devuelve, como ruta absoluta, la carpeta de las copias con fecha del hub.
+func HubBackupDir() (string, error) {
+	dir := Resolve(SyncHubBackupDir)
+	if dir == "" {
+		data, err := DefaultDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(data, "hub-backups")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("%s inválida %q: %w", SyncHubBackupDir.File, dir, err)
+	}
+	return abs, nil
+}
+
+// ParseHubBackupInterval interpreta sync_hub_backup_interval; 0 desactiva las copias automáticas.
+func ParseHubBackupInterval(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("%s inválido %q: usa una duración como 24h, o 0 para desactivar las copias",
+			SyncHubBackupInterval.File, raw)
+	}
+	return d, nil
+}
+
+// ParseHubBackupKeep interpreta sync_hub_backup_keep. Exige al menos 1: con 0 se borraría la copia
+// recién hecha.
+func ParseHubBackupKeep(raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%s inválido %q: usa un número entero de 1 o más", SyncHubBackupKeep.File, raw)
+	}
+	return n, nil
 }
 
 // Proveedores de embeddings reconocidos por embed_provider.

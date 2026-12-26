@@ -29,7 +29,8 @@ func hubTestApp(t *testing.T) (app *App, dir string, opened *int) {
 	dir = t.TempDir()
 	t.Setenv("KANDEL_DATA_DIR", dir)
 	for _, k := range []config.Key{config.SyncHubMode, config.SyncHubAddr, config.SyncHubTLSCert,
-		config.SyncHubTLSKey, config.SyncHubRate} {
+		config.SyncHubTLSKey, config.SyncHubRate, config.SyncHubBackupDir, config.SyncHubBackupInterval,
+		config.SyncHubBackupKeep} {
 		t.Setenv(k.Env, "")
 	}
 	app, _, _, _, _ = newTestApp()
@@ -41,6 +42,12 @@ func hubTestApp(t *testing.T) (app *App, dir string, opened *int) {
 			return nil, nil, err
 		}
 		return store, store.Close, nil
+	}
+	app.HubBackup = func(ctx context.Context, dest string) error {
+		return sqlite.BackupHub(ctx, filepath.Join(dir, "hub.db"), dest)
+	}
+	app.HubRestore = func(ctx context.Context, src string) (string, error) {
+		return sqlite.RestoreHub(ctx, src, filepath.Join(dir, "hub.db"))
 	}
 	return app, dir, opened
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -51,6 +52,7 @@ type testHub struct {
 	mode      string
 	url       string
 	path      string       // hub.db del almacén vigente tras el último wipe (vacío en relay)
+	close     func() error // cierra ese hub.db
 	handler   atomic.Value // http.HandlerFunc
 	intercept atomic.Value // interceptor
 	posts     atomic.Int32 // subidas recibidas
@@ -97,29 +99,49 @@ func newHubInMode(t *testing.T, mode string) *testHub {
 // wipe cambia el almacén por uno vacío, como un hub que pierde su base al reiniciar.
 func (h *testHub) wipe() {
 	h.t.Helper()
-	path, handler := h.emptyStore()
-	h.path = path
+	path, handler, closeStore := h.emptyStore()
+	h.path, h.close = path, closeStore
 	h.handler.Store(handler)
 }
 
-func (h *testHub) emptyStore() (string, http.HandlerFunc) {
+func (h *testHub) emptyStore() (string, http.HandlerFunc, func() error) {
 	h.t.Helper()
 	if h.mode == config.HubModeRelay {
-		return "", hub.Handler(hub.NewMemoryStore(), hub.WithMode(h.mode)).ServeHTTP
+		return "", hub.Handler(hub.NewMemoryStore(), hub.WithMode(h.mode)).ServeHTTP, nil
 	}
 	path := filepath.Join(h.t.TempDir(), "hub.db")
+	handler, closeStore := h.openStore(path)
+	return path, handler, closeStore
+}
+
+func (h *testHub) openStore(path string) (http.HandlerFunc, func() error) {
+	h.t.Helper()
 	store, err := sqlite.OpenHubStore(context.Background(), path)
 	if err != nil {
 		h.t.Fatalf("OpenHubStore: %v", err)
 	}
 	h.t.Cleanup(func() { store.Close() })
-	return path, hub.Handler(store, hub.WithMode(h.mode)).ServeHTTP
+	return hub.Handler(store, hub.WithMode(h.mode)).ServeHTTP, store.Close
+}
+
+// restore detiene el hub, instala la copia como hace `kandel hub restore` y lo vuelve a arrancar.
+func (h *testHub) restore(copyPath string) {
+	h.t.Helper()
+	if err := h.close(); err != nil {
+		h.t.Fatalf("cerrar hub.db: %v", err)
+	}
+	if _, err := sqlite.RestoreHub(context.Background(), copyPath, h.path); err != nil {
+		h.t.Fatalf("RestoreHub: %v", err)
+	}
+	handler, closeStore := h.openStore(h.path)
+	h.close = closeStore
+	h.handler.Store(handler)
 }
 
 // wipeBefore vacía el hub justo antes de la n-ésima petición con ese método: un reinicio a medias.
 func (h *testHub) wipeBefore(method string, n int32) {
 	h.t.Helper()
-	_, fresh := h.emptyStore()
+	_, fresh, _ := h.emptyStore()
 	var seen atomic.Int32
 	h.intercept.Store(interceptor(func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
 		if r.Method == method && seen.Add(1) == n {
@@ -773,4 +795,68 @@ func TestStatusInformaModoYPublicado(t *testing.T) {
 			t.Errorf("tras sincronizar debía constar como publicado: %+v", st)
 		}
 	})
+}
+
+// TestCopiaAntiguaRestauradaSeRepone: tras `kandel hub restore` las PC vuelven a publicar lo que la
+// copia no tenía, incluidos los borrados, y el hub queda completo para una PC nueva.
+func TestCopiaAntiguaRestauradaSeRepone(t *testing.T) {
+	for _, first := range []string{"sincroniza primero A", "sincroniza primero B"} {
+		t.Run(first, func(t *testing.T) { testCopiaRestaurada(t, first == "sincroniza primero B") })
+	}
+}
+
+func testCopiaRestaurada(t *testing.T, bFirst bool) {
+	ctx := context.Background()
+	h := newTestHub(t)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	edited := a.save("para editar")
+	removed := a.save("para borrar")
+	b.save("antigua de B")
+	a.syncNow()
+	b.syncNow()
+	a.syncNow()
+
+	copyPath := filepath.Join(t.TempDir(), "copia.db")
+	if err := sqlite.BackupHub(ctx, h.path, copyPath); err != nil {
+		t.Fatalf("BackupHub con el hub en marcha: %v", err)
+	}
+
+	a.clock.advance(time.Hour)
+	b.clock.advance(time.Hour)
+	a.save("posterior de A")
+	b.save("posterior de B")
+	content := "editada después de la copia"
+	if _, err := a.memories.Update(ctx, edited.ID, service.UpdateInput{Content: &content}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	a.delete(removed.ID)
+	a.syncNow()
+	b.syncNow()
+	a.syncNow()
+	assertSamePCs(t, a, b)
+	want := a.snapshot()
+
+	h.restore(copyPath)
+	one, other := a, b
+	if bFirst {
+		one, other = b, a
+	}
+	if rep := one.syncNow(); rep.FullReason != hubLost {
+		t.Errorf("debía notar el hub restaurado: %q", rep.FullReason)
+	}
+	other.syncNow()
+	one.syncNow()
+
+	assertSamePCs(t, a, b)
+	fresh := newTestPC(t, h, twoPCStart)
+	fresh.syncNow()
+	assertSamePCs(t, a, fresh)
+	if got := a.snapshot(); !maps.Equal(got, want) {
+		t.Errorf("las PC cambiaron al restaurar: %v, se esperaba %v", got, want)
+	}
+	for name, pc := range map[string]*testPC{"A": a, "B": b, "nueva": fresh} {
+		if pc.live(removed.SyncID) != nil {
+			t.Errorf("en %s reapareció la memoria borrada", name)
+		}
+	}
 }

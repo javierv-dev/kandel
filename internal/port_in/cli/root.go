@@ -183,6 +183,12 @@ type App struct {
 	// cerrarlo y un error. Es una fábrica para no abrir la base del hub en cada invocación de la CLI.
 	// nil si el hub no está cableado.
 	OpenHub func(ctx context.Context) (hub.Store, func() error, error)
+
+	// HubBackup copia la base del hub en dest, que no debe existir, aunque el hub esté en marcha.
+	// HubRestore instala en su lugar la copia src, con el hub detenido, y devuelve dónde quedó la base
+	// anterior ("" si no había). nil si el hub no está cableado.
+	HubBackup  func(ctx context.Context, dest string) error
+	HubRestore func(ctx context.Context, src string) (previous string, err error)
 }
 
 // Command es un subcomando de la CLI. Name es la palabra que lo invoca; Synopsis es la línea

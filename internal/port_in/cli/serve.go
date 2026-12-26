@@ -228,6 +228,15 @@ func serveHub(ctx context.Context, app *App, opts hubServeOptions) error {
 			"rechazan http:// fuera de localhost.\n", addr)
 	}
 
+	// Antes de abrir nada: un ajuste de copias inválido no puede pasar en silencio.
+	var backups *hubBackups
+	if !relay {
+		var err error
+		if backups, err = configuredHubBackups(app.HubBackup); err != nil {
+			return err
+		}
+	}
+
 	// En relay no se llama a OpenHub: es lo que garantiza que hub.db no se abra ni se cree.
 	var store hub.Store
 	if relay {
@@ -242,6 +251,9 @@ func serveHub(ctx context.Context, app *App, opts hubServeOptions) error {
 		defer closeStore()
 		store = persistent
 		fmt.Fprintln(app.Out, "modo backup: las memorias se guardan en hub.db")
+		if backups != nil {
+			fmt.Fprintln(app.Out, backups.describe())
+		}
 	}
 
 	srv := &nethttp.Server{
@@ -256,6 +268,10 @@ func serveHub(ctx context.Context, app *App, opts hubServeOptions) error {
 
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if backups != nil && backups.interval > 0 {
+		// Registrado después de closeStore, así que espera a la copia antes de que se cierre la base.
+		defer backups.start(sigCtx)()
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		if useTLS {
