@@ -1,4 +1,58 @@
-# Desplegar el hub de sync en Google Cloud (Always Free) con HTTPS
+# Desplegar el hub de sync
+
+## Elegir el modo
+
+| | `relay` (puente) | `backup` (respaldo, por defecto) |
+|---|---|---|
+| Dónde guarda | Solo en RAM | En `hub.db`, con copias diarias |
+| Al apagarlo | Se vacía; cada PC vuelve a publicar lo suyo | Conserva todo |
+| Si pierdes una PC | Recuperas solo lo que tenga otra PC | Recuperas lo que esa PC haya sincronizado |
+| Uso típico | En una de tus PC, para pasar memorias a la otra | En un servidor siempre encendido |
+
+```bash
+kandel serve --sync-hub --mode relay    # o --mode backup
+```
+
+También se puede fijar con `kandel config set sync_hub_mode relay`; `--mode` tiene prioridad.
+`kandel sync status` muestra el modo del hub y si ya recibió todas las memorias de la máquina.
+
+Para cambiar de modo o de servidor, apunta `sync_url` al hub nuevo y ejecuta `kandel sync` en cada PC:
+se publica todo de nuevo.
+
+## Modo puente entre dos PC con Tailscale
+
+[Tailscale](https://tailscale.com) une tus máquinas en una red privada y pone el HTTPS, sin dominio ni
+puertos abiertos. En ambas PC, haz antes una copia con `kandel backup <archivo>`.
+
+**PC que hospeda el hub:**
+
+```bash
+kandel config gen-token                          # genera el token; úsalo en las dos PC
+kandel config set sync_token <token>
+kandel config set sync_url http://127.0.0.1:8766
+kandel serve --sync-hub --mode relay             # déjalo corriendo en otra terminal
+tailscale serve --bg 8766                        # muestra la URL https://<pc>.<red>.ts.net
+kandel sync
+```
+
+`--bg` mantiene la publicación tras reiniciar, pero no arranca el hub: en Windows, crea una tarea
+programada al iniciar sesión.
+
+**La otra PC:**
+
+```bash
+kandel config set sync_token <el mismo token>
+kandel config set sync_url https://<pc>.<red>.ts.net
+kandel sync
+```
+
+Vuelve a ejecutar `kandel sync` en la primera para que reciba lo de la segunda. Las dos deben mostrar la
+misma huella del token en `kandel sync status`. Después, activa `sync_auto` en ambas: envían y reciben
+solas cada `sync_interval`. Si el hub está apagado, los cambios esperan en cada PC.
+
+Usa el mismo proveedor de embeddings en las dos PC: los vectores no viajan, cada una calcula los suyos.
+
+## Modo respaldo en Google Cloud (Always Free) con HTTPS
 
 Esta guía despliega el **hub de sincronización** de kandel en una VM `e2-micro`
 del *Always Free* de Google Cloud, con TLS terminado por **Caddy** (certificado
@@ -75,7 +129,7 @@ Wants=network-online.target
 [Service]
 User=kandel
 Environment=KANDEL_DATA_DIR=/var/lib/kandel
-ExecStart=/usr/local/bin/kandel serve --sync-hub
+ExecStart=/usr/local/bin/kandel serve --sync-hub --mode backup
 Restart=on-failure
 RestartSec=5
 
@@ -161,10 +215,41 @@ suben lo cambiado.
 
 ---
 
+## Copias y restauración (modo respaldo)
+
+El hub copia `hub.db` al arrancar, si la última copia ya venció, y luego cada día. No hace falta
+detenerlo.
+
+| Clave | Por defecto | Qué hace |
+|---|---|---|
+| `sync_hub_backup_dir` | `<datos>/hub-backups` | Carpeta de las copias |
+| `sync_hub_backup_interval` | `24h` | Cada cuánto copia; `0` lo desactiva |
+| `sync_hub_backup_keep` | `14` | Cuántas copias conserva |
+
+```bash
+# copia manual, también con el hub en marcha
+sudo -u kandel env KANDEL_DATA_DIR=/var/lib/kandel kandel hub backup
+
+# restaurar, con el hub detenido
+sudo systemctl stop kandel-hub
+sudo -u kandel env KANDEL_DATA_DIR=/var/lib/kandel kandel hub restore <copia>
+sudo systemctl start kandel-hub
+```
+
+`restore` comprueba la copia y conserva el `hub.db` anterior. Después, cada PC publica lo que falte en su
+siguiente sync.
+
+- **Lleva las copias a otro equipo.** Si están en el mismo disco, se pierden con él. Contienen tus
+  memorias sin cifrar.
+- **No deshacen cambios.** Protegen de perder o dañar `hub.db`; si editaste o borraste una memoria, las
+  PC vuelven a publicar ese cambio. Para recuperar una borrada, usa `mem_restore`.
+
+---
+
 ## Comprobaciones rápidas
 
 - **Proceso vivo:** `curl https://hub.tudominio.com/healthz` debe responder
-  `{"status":"ok"}` (no pide token).
+  con `"status":"ok"` y el modo del hub (no pide token).
 - **HTTPS vivo:** `curl -i https://hub.tudominio.com/memory/<token>/changes?since=0`
   con `Authorization: Bearer <token>` debe responder `200` y un JSON de cambios.
 - **Sin token → 401:** la misma URL sin el Bearer correcto debe dar `401`.
@@ -182,8 +267,9 @@ suben lo cambiado.
 - **Si el hub pierde su base** (se borra `hub.db` o se restaura un backup viejo), el
   primer sync de cada máquina lo detecta ("el hub perdió su historial") y vuelve a
   publicar todo solo. Haz un `kandel sync` en cada máquina para reponerlo entero.
-- **Backup del hub:** basta con copiar `hub.db` con el servicio detenido
-  (`systemctl stop kandel-hub`); el hub se apaga de forma ordenada con SIGTERM.
+- **Actualizar desde v9.12.1 o anterior:** actualiza todas las máquinas. Una memoria restaurada con una
+  versión anterior no revive en las demás, y al actualizar puede aparecer como conflicto. Para
+  conservarla: `kandel sync conflicts --keep <sync_id>`.
 - El pull se sirve **paginado** (500 filas por página): un arranque en frío con
   miles de memorias no genera respuestas gigantes.
 - El rate limit es **defensa en profundidad**, no la seguridad primaria: esa es la
