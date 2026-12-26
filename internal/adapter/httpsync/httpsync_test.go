@@ -325,3 +325,18 @@ func TestPullEntrePaginas(t *testing.T) {
 		}
 	}
 }
+
+// TestErrorDeRedNoMuestraElToken: con el hub apagado, el error va a los registros en cada intento.
+func TestErrorDeRedNoMuestraElToken(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	c := NewClient(srv.URL)
+	const token = "secreto-de-prueba"
+	_, pushErr := c.Push(context.Background(), "memory", token, []ports.Change{{Key: "a", Op: "upsert", Payload: []byte("{}"), UpdatedAt: time.Unix(1, 0)}})
+	_, pullErr := c.Pull(context.Background(), "memory", token, 0, "")
+	for name, err := range map[string]error{"push": pushErr, "pull": pullErr} {
+		if err == nil || strings.Contains(err.Error(), token) || !strings.Contains(err.Error(), srv.URL) {
+			t.Errorf("%s: el error debe nombrar el hub y no el token: %v", name, err)
+		}
+	}
+}

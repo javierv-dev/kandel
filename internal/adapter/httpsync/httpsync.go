@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -154,7 +155,7 @@ func (c *Client) Push(ctx context.Context, ns, target string, changes []ports.Ch
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
+		return "", fmt.Errorf("httpsync: llamar a %s: %w", c.host, withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -244,7 +245,7 @@ func (c *Client) pullPage(ctx context.Context, ns, target string, cursor int64, 
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return pullResponse{}, fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
+		return pullResponse{}, fmt.Errorf("httpsync: llamar a %s: %w", c.host, withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -270,7 +271,7 @@ func (c *Client) Ping(ctx context.Context) (string, error) {
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
+		return "", fmt.Errorf("httpsync: llamar a %s: %w", c.host, withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -284,6 +285,16 @@ func (c *Client) Ping(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	return health.Mode, nil
+}
+
+// withoutURL quita la URL del error de net/http: la ruta lleva el token, y el error acaba en los
+// registros y en la respuesta de mem_sync.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
 
 // changesURL arma la ruta /{ns}/{target}/changes escapando el target (es un token, puede traer

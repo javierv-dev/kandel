@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -474,37 +475,51 @@ func (s *SyncService) ResolveConflict(ctx context.Context, syncID string, takeRe
 		return err
 	}
 	if c == nil {
-		return nil // ya resuelto o inexistente: idempotente
+		return fmt.Errorf("no hay un conflicto pendiente para %q: %w", syncID, domain.ErrNotFound)
 	}
 	return s.uow.Do(ctx, func(ctx context.Context) error {
+		local, err := s.memories.GetBySyncIDAny(ctx, c.SyncID)
+		if err != nil {
+			return err
+		}
 		if takeRemote {
 			if _, _, err := s.applyChange(ctx, ports.Change{
 				Key: c.SyncID, Op: c.IncomingOp, Payload: c.Incoming, UpdatedAt: c.IncomingAt, Project: c.Project,
 			}, true); err != nil {
 				return err
 			}
-		} else if err := s.keepLocal(ctx, *c); err != nil {
-			return err
+			// Si lo local se cambió después del choque, el hub ya puede tener ese cambio, que es más nuevo:
+			// la versión elegida solo gana en las otras máquinas si se publica con una fecha posterior.
+			if local != nil && !lastChange(*local).Before(c.IncomingAt) {
+				if err := s.republish(ctx, c.SyncID, lastChange(*local)); err != nil {
+					return err
+				}
+			}
+		} else if local != nil && !lastChange(*local).After(c.IncomingAt) {
+			// Si lo local ya era posterior no hace falta: su propio cambio ya viajó o está en la cola.
+			if err := s.republish(ctx, c.SyncID, c.IncomingAt); err != nil {
+				return err
+			}
 		}
 		return s.sync.DeleteConflict(ctx, syncID)
 	})
 }
 
-// keepLocal fecha el estado local (vivo o borrado) después de la fila remota descartada y lo encola. Si
-// ya era posterior, no hace falta: su propio cambio ya viajó o está en la cola.
-func (s *SyncService) keepLocal(ctx context.Context, c domain.SyncConflict) error {
-	local, err := s.memories.GetBySyncIDAny(ctx, c.SyncID)
+// lastChange es la fecha del último cambio de una memoria: su edición o su borrado.
+func lastChange(m domain.Memory) time.Time {
+	if m.DeletedAt != nil && m.DeletedAt.After(m.UpdatedAt) {
+		return *m.DeletedAt
+	}
+	return m.UpdatedAt
+}
+
+// republish fecha el estado local (vivo o borrado) después de su último cambio y de after, y lo encola.
+func (s *SyncService) republish(ctx context.Context, syncID string, after time.Time) error {
+	local, err := s.memories.GetBySyncIDAny(ctx, syncID)
 	if err != nil || local == nil {
 		return err
 	}
-	last := local.UpdatedAt
-	if local.DeletedAt != nil && local.DeletedAt.After(last) {
-		last = *local.DeletedAt
-	}
-	if last.After(c.IncomingAt) {
-		return nil
-	}
-	at := laterThan(s.now().UTC(), last, c.IncomingAt)
+	at := laterThan(s.now().UTC(), lastChange(*local), after)
 	op := domain.SyncOpUpsert
 	if local.IsDeleted() {
 		op = domain.SyncOpDelete
@@ -526,7 +541,7 @@ func (s *SyncService) keepLocal(ctx context.Context, c domain.SyncConflict) erro
 		return err
 	}
 	return s.sync.EnqueueMutation(ctx, domain.SyncMutation{
-		TargetKey: s.queueTarget, Entity: domain.SyncEntityMemory, EntityKey: c.SyncID, Op: op,
+		TargetKey: s.queueTarget, Entity: domain.SyncEntityMemory, EntityKey: syncID, Op: op,
 		Payload: payload, Source: sourceLocal, Project: local.Project, OccurredAt: at,
 	})
 }
@@ -734,8 +749,21 @@ func (s *SyncService) Sync(ctx context.Context, opts SyncOptions) (SyncReport, e
 		return rep, err
 	}
 	forced := ""
+	var protected PullResult
 	if opts.Full {
 		forced = reasonRequested
+		state, err := s.sync.GetCursor(ctx, s.cursorKey)
+		if err != nil {
+			return rep, err
+		}
+		// Con un cursor anterior a v11, Pull distingue lo ya recibido para no pisar decisiones locales
+		// (ver unknownOrigin). Hay que hacerlo antes de olvidar ese cursor.
+		if state.Cursor > 0 && state.HubID == "" {
+			if protected, err = s.Pull(ctx); err != nil {
+				return rep, err
+			}
+			protected.Conflicts = 0 // siguen en la bandeja: la bajada completa los vuelve a contar
+		}
 		// Se olvidan el cursor (para bajar el feed entero y reponer lo que falte aquí) y la marca de
 		// publicado (si algo falla a medias, la siguiente sincronización lo repite).
 		if err := s.sync.SetCursor(ctx, s.cursorKey, 0, ""); err != nil {
@@ -748,6 +776,7 @@ func (s *SyncService) Sync(ctx context.Context, opts SyncOptions) (SyncReport, e
 	pushed := rep.Pushed
 	rep, err := s.pullAndPublish(ctx, forced)
 	rep.Pushed = pushed
+	rep.Pull = mergePulls(protected, rep.Pull)
 	return rep, err
 }
 

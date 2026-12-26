@@ -2,10 +2,12 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/javierv-dev/kandel/internal/domain"
 	"github.com/javierv-dev/kandel/internal/service"
 )
 
@@ -38,9 +40,11 @@ func (pc *testPC) autoPull() service.PullResult {
 	return res
 }
 
-func (pc *testPC) keepLocal(syncID string) {
+func (pc *testPC) keepLocal(syncID string) { pc.t.Helper(); pc.resolve(syncID, false) }
+
+func (pc *testPC) resolve(syncID string, takeRemote bool) {
 	pc.t.Helper()
-	if err := pc.sync.ResolveConflict(context.Background(), syncID, false); err != nil {
+	if err := pc.sync.ResolveConflict(context.Background(), syncID, takeRemote); err != nil {
 		pc.t.Fatalf("ResolveConflict: %v", err)
 	}
 }
@@ -253,4 +257,68 @@ func TestAutoSyncConHubApagado(t *testing.T) {
 			t.Error("la memoria creada sin conexión no llegó a B")
 		}
 	})
+}
+
+// TestTomarLaRemotaTrasOtroCambioGanaEnLasDosPC: si lo local cambió después del choque, el hub tiene ese
+// cambio, más nuevo; la versión elegida debe publicarse para que las PC no queden distintas.
+func TestTomarLaRemotaTrasOtroCambioGanaEnLasDosPC(t *testing.T) {
+	changes := map[string]func(a, b *testPC, id string){
+		"B edita":        func(_, b *testPC, id string) { b.edit(id, "otra de B") },
+		"las dos borran": func(a, b *testPC, id string) { a.delete(a.live(id).ID); b.delete(b.live(id).ID) },
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			bothStores(t, func(t *testing.T, h *testHub) {
+				a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+				id := clash(t, a, b, func(id string) { b.edit(id, "versión de B") })
+				a.clock.advance(5 * time.Hour)
+				b.clock.advance(6 * time.Hour)
+				change(a, b, id)
+				a.syncNow()
+				b.syncNow()
+				a.syncNow()
+
+				b.resolve(id, true)
+				b.syncNow()
+				a.syncNow()
+				h.wipe()
+				a.syncNow()
+				b.syncNow()
+				assertSamePCs(t, a, b)
+				if got := a.live(id); got == nil || got.Content != "versión de A" {
+					t.Errorf("la versión elegida debía quedar en A: %+v", got)
+				}
+			})
+		})
+	}
+}
+
+// TestSyncCompletoTrasActualizarNoPisaLoConservado: --full tampoco debe saltarse la protección.
+func TestSyncCompletoTrasActualizarNoPisaLoConservado(t *testing.T) {
+	h := newTestHub(t)
+	a, b := newTestPC(t, h, twoPCStart), newTestPC(t, h, twoPCStart)
+	id := clash(t, a, b, func(id string) { b.edit(id, "versión de B") })
+	b.syncNow()
+	if err := b.syncRepo.DeleteConflict(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	b.forgetHubID()
+
+	rep, err := b.sync.Sync(context.Background(), service.SyncOptions{Full: true})
+	if err != nil {
+		t.Fatalf("Sync completo: %v", err)
+	}
+	if got := b.live(id); got == nil || got.Content != "versión de B" {
+		t.Errorf("--full pisó la versión conservada: %+v", got)
+	}
+	if rep.Pull.Conflicts != 1 {
+		t.Errorf("debía informar 1 choque: %+v", rep.Pull)
+	}
+}
+
+func TestResolverUnConflictoInexistenteDaError(t *testing.T) {
+	a := newTestPC(t, newTestHub(t), twoPCStart)
+	if err := a.sync.ResolveConflict(context.Background(), "mem-inexistente", true); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("se esperaba ErrNotFound, fue %v", err)
+	}
 }
