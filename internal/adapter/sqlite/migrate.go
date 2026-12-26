@@ -265,6 +265,14 @@ const schemaV10 = `
 ALTER TABLE memories ADD COLUMN unknown_fields TEXT NOT NULL DEFAULT '';
 `
 
+// schemaV11 recuerda a qué hub pertenece cada cursor (hub_id) y qué hub ya recibió todas las memorias
+// de esta máquina (published_hub_id). Vacío = desconocido, así que la primera sincronización con un
+// hub que se identifique baja y publica todo una vez.
+const schemaV11 = `
+ALTER TABLE sync_cursor ADD COLUMN hub_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE sync_cursor ADD COLUMN published_hub_id TEXT NOT NULL DEFAULT '';
+`
+
 // migration es un paso de evolución del esquema, identificado por un número de versión
 // estrictamente creciente. PRAGMA user_version registra hasta qué versión se ha migrado la base,
 // de modo que cada migración corre una sola vez a lo largo de la vida de la instalación.
@@ -293,6 +301,7 @@ var migrations = []migration{
 	{version: 8, sql: schemaV8},
 	{version: 9, sql: schemaV9},
 	{version: 10, sql: schemaV10},
+	{version: 11, sql: schemaV11},
 }
 
 // migrate aplica, en orden, las migraciones con versión mayor que la registrada en la base

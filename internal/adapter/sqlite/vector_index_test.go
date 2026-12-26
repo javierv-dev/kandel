@@ -192,7 +192,7 @@ func TestPendingEmbedding(t *testing.T) {
 	if err := idx.Upsert(ctx, borrado, []float32{1, 0}, "bge-m3"); err != nil {
 		t.Fatalf("Upsert borrado: %v", err)
 	}
-	if err := repo.SoftDelete(ctx, borrado); err != nil {
+	if err := repo.SoftDelete(ctx, borrado, baseTime); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
 

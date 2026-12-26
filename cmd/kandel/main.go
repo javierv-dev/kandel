@@ -183,8 +183,8 @@ func run(args []string) error {
 		BuildDate:     buildDate,
 		Schema:        schemaVersion,
 		Update:        updateChecker,
-		// OpenHub abre la base del hub bajo demanda (solo `serve --sync-hub`), separada de la del
-		// cliente: el hub es un almacén sin lógica de dominio.
+		// OpenHub abre la base del hub bajo demanda (solo `serve --sync-hub` en modo backup), separada
+		// de la del cliente: el hub es un almacén sin lógica de dominio.
 		OpenHub: func(ctx context.Context) (hub.Store, func() error, error) {
 			dir, err := config.DefaultDir()
 			if err != nil {
@@ -193,14 +193,39 @@ func run(args []string) error {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return nil, nil, fmt.Errorf("crear el directorio de datos %q: %w", dir, err)
 			}
-			store, err := sqlite.OpenHubStore(ctx, filepath.Join(dir, "hub.db"))
+			store, err := sqlite.OpenHubStore(ctx, filepath.Join(dir, hubFileName))
 			if err != nil {
 				return nil, nil, err
 			}
 			return store, store.Close, nil
 		},
+		HubBackup: func(ctx context.Context, dest string) error {
+			path, err := hubDatabasePath()
+			if err != nil {
+				return err
+			}
+			return sqlite.BackupHub(ctx, path, dest)
+		},
+		HubRestore: func(ctx context.Context, src string) (string, error) {
+			path, err := hubDatabasePath()
+			if err != nil {
+				return "", err
+			}
+			return sqlite.RestoreHub(ctx, src, path)
+		},
 	}
 	return cli.Dispatch(ctx, args, app)
+}
+
+// hubFileName es la base del hub dentro del directorio de datos.
+const hubFileName = "hub.db"
+
+func hubDatabasePath() (string, error) {
+	dir, err := config.DefaultDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, hubFileName), nil
 }
 
 // databasePath resuelve la ruta del archivo SQLite. KANDEL_DATA_DIR la sobreescribe; por

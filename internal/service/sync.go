@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -19,11 +20,18 @@ const pushBatchLimit = 500
 // clases (skills, …) usarían otro namespace con el mismo cliente.
 const syncNamespaceMemory = "memory"
 
+// Motivos de una reposición completa; la CLI y el MCP los muestran tal cual.
+const (
+	reasonRequested = "pedida"
+	reasonFirstSync = "primer sync con este hub"
+	reasonHubLost   = "el hub perdió su historial"
+)
+
 // SyncService orquesta la sincronización local-first por change-feed contra el hub. La cola de
 // mutaciones (SyncRepo) es la fuente de verdad de lo que falta subir; el cursor recuerda hasta dónde
-// se ha bajado. Push manda el estado ACTUAL de las memorias cambiadas y el hub arbitra por LWW
-// (updated_at); Pull trae lo ajeno y lo aplica con el mismo guard LWW del lado cliente, de forma
-// idempotente por sync_id.
+// se ha bajado y de qué hub. Push manda el estado ACTUAL de las memorias cambiadas y el hub arbitra
+// por LWW (updated_at); Pull trae lo ajeno y lo aplica con el mismo guard LWW del lado cliente, de
+// forma idempotente por sync_id.
 type SyncService struct {
 	sync     ports.SyncRepo
 	client   ports.SyncClient
@@ -48,6 +56,8 @@ type SyncService struct {
 	// el siguiente se omite en vez de encolarse (§13.3 del plan). No afecta a los caminos manuales
 	// (CLI/MCP), que llaman a Push/Pull directo: el usuario que pide un sync explícito lo espera.
 	autoMu sync.Mutex
+
+	now func() time.Time // reloj; las pruebas lo sustituyen
 }
 
 // NewSyncService construye el servicio. hubToken es el token/namespace del usuario en el hub (Bearer);
@@ -56,7 +66,7 @@ type SyncService struct {
 // el token puede ser cualquier secreto sin desalinear la cola con la que llenan los productores.
 func NewSyncService(sync ports.SyncRepo, client ports.SyncClient, memories ports.MemoryRepo, uow ports.UnitOfWork, hubToken string, opts ...SyncOption) *SyncService {
 	s := &SyncService{sync: sync, client: client, memories: memories, uow: uow,
-		queueTarget: defaultSyncTarget, hubToken: hubToken, cursorKey: defaultSyncTarget}
+		queueTarget: defaultSyncTarget, hubToken: hubToken, cursorKey: defaultSyncTarget, now: time.Now}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -171,7 +181,7 @@ func (s *SyncService) pushBatch(ctx context.Context, pending []domain.SyncMutati
 		})
 	}
 
-	if err := s.client.Push(ctx, syncNamespaceMemory, s.hubToken, changes); err != nil {
+	if _, err := s.client.Push(ctx, syncNamespaceMemory, s.hubToken, changes); err != nil {
 		return 0, err
 	}
 	if err := s.sync.Ack(ctx, s.queueTarget, seqs); err != nil {
@@ -182,13 +192,14 @@ func (s *SyncService) pushBatch(ctx context.Context, pending []domain.SyncMutati
 
 // PullResult resume un Pull.
 type PullResult struct {
-	Applied     int   // número de filas aplicadas localmente
-	Conflicts   int   // filas NO aplicadas por edición concurrente (quedan en la bandeja de conflictos)
-	SchemaDrift int   // memorias aplicadas que traían campos desconocidos de una versión más nueva (se preservan)
-	NewCursor   int64 // cursor tras el Pull
+	Applied     int    // número de filas aplicadas localmente
+	Conflicts   int    // filas NO aplicadas por edición concurrente (quedan en la bandeja de conflictos)
+	SchemaDrift int    // memorias aplicadas que traían campos desconocidos de una versión más nueva (se preservan)
+	NewCursor   int64  // cursor tras el Pull
+	HubID       string // hub del que se bajó; vacío si es un hub antiguo que no se identifica
 	// HubReset indica que el hub perdió su historial respecto de lo que este cliente ya había bajado
-	// (hub.db borrado o restaurado de un backup). Lo ya subido desde aquí puede faltar en el hub: hay que
-	// volver a publicarlo (Sync lo hace solo; ver FullPush).
+	// (hub.db borrado, restaurado de un backup o cambiado por otro). Lo ya subido desde aquí puede faltar
+	// en el hub: hay que volver a publicarlo (Sync lo hace solo; ver FullPush).
 	HubReset bool
 }
 
@@ -201,25 +212,62 @@ type PullResult struct {
 // de conflictos para que el usuario decida. El cursor avanza igual (la fila queda en la bandeja, no se
 // pierde).
 func (s *SyncService) Pull(ctx context.Context) (PullResult, error) {
-	cursor, err := s.sync.GetCursor(ctx, s.cursorKey)
+	state, err := s.sync.GetCursor(ctx, s.cursorKey)
 	if err != nil {
 		return PullResult{}, err
 	}
-	pendingKeys, err := s.pendingMemoryKeys(ctx)
+	pendingKeys, err := s.sync.PendingMemoryKeys(ctx, s.queueTarget)
 	if err != nil {
 		return PullResult{}, err
 	}
-	changes, newCursor, err := s.client.Pull(ctx, syncNamespaceMemory, s.hubToken, cursor)
+	// Un choque sin resolver también espera la decisión del usuario, aunque su mutación ya se subiera.
+	conflicts, err := s.sync.ListConflicts(ctx, "")
 	if err != nil {
 		return PullResult{}, err
+	}
+	for _, c := range conflicts {
+		pendingKeys[c.SyncID] = true
+	}
+	feed, err := s.client.Pull(ctx, syncNamespaceMemory, s.hubToken, state.Cursor, state.HubID)
+	if err != nil {
+		return PullResult{}, err
+	}
+	// Un cursor sin hub_id (base anterior a v11 o bajado de un hub antiguo) no se puede atribuir a este
+	// hub: se baja todo de nuevo. Es idempotente y no significa que el hub haya perdido nada.
+	unknownOrigin := state.Cursor > 0 && state.HubID == "" && feed.HubID != ""
+	// newKeys son las filas posteriores al cursor. El resto de la bajada completa probablemente ya se
+	// recibió: si aun así difiere de lo local, es porque aquí se decidió otra cosa (se conservó la versión
+	// local o se restauró la memoria), y pisarla sin preguntar desharía esa decisión.
+	newKeys := map[string]bool{}
+	if unknownOrigin {
+		if !feed.Reset && feed.Cursor >= state.Cursor {
+			for _, ch := range feed.Changes {
+				newKeys[ch.Key] = true
+			}
+		}
+		feed, err = s.client.Pull(ctx, syncNamespaceMemory, s.hubToken, 0, feed.HubID)
+		if err != nil {
+			return PullResult{}, err
+		}
 	}
 
-	// Un pull normal nunca devuelve un cursor menor que el enviado: si pasa, el hub avisó que nuestro
-	// cursor iba por delante de su historial (hub reiniciado o restaurado) y sirvió desde 0.
-	result := PullResult{NewCursor: newCursor, HubReset: newCursor < cursor}
+	// Un hub antiguo delata la pérdida de historial devolviendo un cursor menor que el enviado.
+	result := PullResult{
+		NewCursor: feed.Cursor,
+		HubID:     feed.HubID,
+		HubReset:  !unknownOrigin && (feed.Reset || feed.Cursor < state.Cursor),
+	}
 	err = s.uow.Do(ctx, func(ctx context.Context) error {
-		for _, ch := range changes {
-			if pendingKeys[ch.Key] {
+		for _, ch := range feed.Changes {
+			guarded := pendingKeys[ch.Key]
+			if !guarded && unknownOrigin && !newKeys[ch.Key] {
+				existing, err := s.memories.GetBySyncIDAny(ctx, ch.Key)
+				if err != nil {
+					return err
+				}
+				guarded = existing != nil
+			}
+			if guarded {
 				// Pendiente local + fila remota en la misma memoria. Solo es edición concurrente REAL si
 				// la remota ganaría el LWW (es más nueva que lo local); si no, es el eco de nuestro propio
 				// push (misma fila que acabamos de subir) o una fila más vieja: no es conflicto. Sin este
@@ -252,7 +300,15 @@ func (s *SyncService) Pull(ctx context.Context) (PullResult, error) {
 				}
 			}
 		}
-		return s.sync.SetCursor(ctx, s.cursorKey, newCursor)
+		if err := s.sync.SetCursor(ctx, s.cursorKey, feed.Cursor, feed.HubID); err != nil {
+			return err
+		}
+		// El mismo hub retrocedió (p. ej. un hub.db viejo puesto a mano): puede faltarle lo que se dio
+		// por publicado.
+		if result.HubReset && feed.HubID != "" && feed.HubID == state.HubID {
+			return s.sync.SetPublishedHubID(ctx, s.cursorKey, "")
+		}
+		return nil
 	})
 	if err != nil {
 		return PullResult{}, err
@@ -261,9 +317,8 @@ func (s *SyncService) Pull(ctx context.Context) (PullResult, error) {
 }
 
 // AutoPush corre Push bajo el guard de exclusión de los disparos automáticos: si ya hay un auto-sync
-// (push o pull) en curso, lo omite y devuelve skipped=true en vez de encolarse. Lo usan el timer del
-// daemon y el disparo del Stop hook, donde solapar syncs no aporta (la cola es la verdad; el siguiente
-// tick reintenta). El resultado sin pendientes es un no-op barato.
+// (push o pull) en curso, lo omite y devuelve skipped=true en vez de encolarse. Lo usa el disparo del
+// Stop hook, donde solapar syncs no aporta (la cola es la verdad; el siguiente disparo reintenta). El resultado sin pendientes es un no-op barato.
 func (s *SyncService) AutoPush(ctx context.Context) (res PushResult, skipped bool, err error) {
 	if !s.autoMu.TryLock() {
 		return PushResult{}, true, nil
@@ -281,12 +336,91 @@ func (s *SyncService) AutoPull(ctx context.Context) (res PullResult, skipped boo
 		return PullResult{}, true, nil
 	}
 	defer s.autoMu.Unlock()
-	res, err = s.Pull(ctx)
-	if err == nil && res.HubReset {
-		// El hub perdió su historial: se vuelve a publicar todo para que las otras máquinas lo reciban.
-		_, err = s.FullPush(ctx)
+	rep, err := s.pullAndPublish(ctx, "")
+	return rep.Pull, false, err
+}
+
+// AutoSync es el Sync completo bajo el mismo guard: sube la cola, baja lo ajeno y publica todo si a este
+// hub le falta algo. Lo usa el timer del daemon. Consulta al hub aunque la cola esté vacía: así recibe lo
+// de las otras máquinas y nota un hub reiniciado sin esperar a que se abra una sesión.
+func (s *SyncService) AutoSync(ctx context.Context) (rep SyncReport, skipped bool, err error) {
+	if !s.autoMu.TryLock() {
+		return SyncReport{}, true, nil
 	}
-	return res, false, err
+	defer s.autoMu.Unlock()
+	rep, err = s.Sync(ctx, SyncOptions{Push: true, Pull: true})
+	return rep, false, err
+}
+
+// pullAndPublish baja lo ajeno y, si a este hub le faltan memorias de esta máquina (o forced trae un
+// motivo), publica todo y vuelve a bajar para que el cursor cubra lo recién publicado. Se baja ANTES de
+// publicar para conocer el hub_id. Si falla a medias, devuelve lo que alcanzó a hacer.
+func (s *SyncService) pullAndPublish(ctx context.Context, forced string) (SyncReport, error) {
+	var rep SyncReport
+	before, err := s.sync.GetCursor(ctx, s.cursorKey)
+	if err != nil {
+		return rep, err
+	}
+	pull, err := s.Pull(ctx)
+	if err != nil {
+		return rep, err
+	}
+	rep.Pull = pull
+	state, err := s.sync.GetCursor(ctx, s.cursorKey)
+	if err != nil {
+		return rep, err
+	}
+	rep.FullReason = forced
+	if forced == "" {
+		rep.FullReason = publishReason(pull, state.PublishedHubID, before.Cursor == 0)
+	}
+	if rep.FullReason == "" {
+		return rep, nil
+	}
+	// Un hub antiguo no permite anotar lo publicado: la única señal de reintento es el cursor 0. Se deja
+	// en 0 mientras se publica y la bajada posterior lo repone.
+	legacy := pull.HubID == ""
+	if legacy {
+		if err := s.sync.SetCursor(ctx, s.cursorKey, 0, ""); err != nil {
+			return rep, err
+		}
+	}
+	res, err := s.FullPush(ctx, pull.HubID)
+	if err != nil {
+		return rep, err
+	}
+	rep.FullPushed = res.Count
+	if res.Count == 0 && !legacy {
+		return rep, nil
+	}
+	again, err := s.Pull(ctx)
+	if err != nil {
+		return rep, err
+	}
+	rep.Pull = mergePulls(rep.Pull, again)
+	return rep, nil
+}
+
+// publishReason indica por qué hay que publicar todo tras un Pull; vacío si no hace falta. Con un hub
+// identificado manda published_hub_id. Uno antiguo solo deja las señales del cursor: firstContact
+// (nunca se había bajado de él) y el retroceso.
+func publishReason(pull PullResult, published string, firstContact bool) string {
+	if pull.HubID == "" {
+		switch {
+		case firstContact:
+			return reasonFirstSync
+		case pull.HubReset:
+			return reasonHubLost
+		}
+		return ""
+	}
+	switch {
+	case published == pull.HubID:
+		return ""
+	case published != "" || pull.HubReset:
+		return reasonHubLost
+	}
+	return reasonFirstSync
 }
 
 // wouldOverwrite indica si la fila entrante ganaría el guard LWW contra el estado local (es decir, si
@@ -326,23 +460,6 @@ func newerThanDeletion(at time.Time, deleted domain.Memory) bool {
 	return deleted.DeletedAt == nil || at.After(*deleted.DeletedAt)
 }
 
-// pendingMemoryKeys devuelve el conjunto de sync_id de memorias con una mutación local sin subir. Es
-// la señal barata de edición concurrente: si un cambio remoto llega para una de estas keys, ambos
-// lados tocaron la misma memoria.
-func (s *SyncService) pendingMemoryKeys(ctx context.Context) (map[string]bool, error) {
-	pending, err := s.sync.ListPending(ctx, s.queueTarget, 0, pushBatchLimit)
-	if err != nil {
-		return nil, err
-	}
-	keys := make(map[string]bool)
-	for _, m := range pending {
-		if m.Entity == domain.SyncEntityMemory {
-			keys[m.EntityKey] = true
-		}
-	}
-	return keys, nil
-}
-
 // ListConflicts devuelve los conflictos de edición concurrente pendientes (todos los proyectos).
 func (s *SyncService) ListConflicts(ctx context.Context) ([]domain.SyncConflict, error) {
 	return s.sync.ListConflicts(ctx, "")
@@ -350,28 +467,95 @@ func (s *SyncService) ListConflicts(ctx context.Context) ([]domain.SyncConflict,
 
 // ResolveConflict cierra un conflicto de edición concurrente. Con takeRemote aplica la fila remota
 // guardada (forzando, aunque su updated_at sea más viejo: es decisión explícita del usuario) y borra
-// el conflicto. Sin takeRemote conserva la versión local y solo descarta la remota de la bandeja.
-//
-// Límite honesto: al conservar la local, si su updated_at es más viejo que el del hub, el próximo Push
-// no la propagará (el hub arbitra por LWW). Localmente sí se conserva.
+// el conflicto. Sin takeRemote conserva la versión local y la publica como cambio nuevo, para que gane
+// también en las otras máquinas y una bajada completa no la pise.
 func (s *SyncService) ResolveConflict(ctx context.Context, syncID string, takeRemote bool) error {
 	c, err := s.sync.GetConflict(ctx, syncID)
 	if err != nil {
 		return err
 	}
 	if c == nil {
-		return nil // ya resuelto o inexistente: idempotente
+		return fmt.Errorf("no hay un conflicto pendiente para %q: %w", syncID, domain.ErrNotFound)
 	}
 	return s.uow.Do(ctx, func(ctx context.Context) error {
+		local, err := s.memories.GetBySyncIDAny(ctx, c.SyncID)
+		if err != nil {
+			return err
+		}
 		if takeRemote {
 			if _, _, err := s.applyChange(ctx, ports.Change{
 				Key: c.SyncID, Op: c.IncomingOp, Payload: c.Incoming, UpdatedAt: c.IncomingAt, Project: c.Project,
 			}, true); err != nil {
 				return err
 			}
+			// Si lo local se cambió después del choque, el hub ya puede tener ese cambio, que es más nuevo:
+			// la versión elegida solo gana en las otras máquinas si se publica con una fecha posterior.
+			if local != nil && !lastChange(*local).Before(c.IncomingAt) {
+				if err := s.republish(ctx, c.SyncID, lastChange(*local)); err != nil {
+					return err
+				}
+			}
+		} else if local != nil && !lastChange(*local).After(c.IncomingAt) {
+			// Si lo local ya era posterior no hace falta: su propio cambio ya viajó o está en la cola.
+			if err := s.republish(ctx, c.SyncID, c.IncomingAt); err != nil {
+				return err
+			}
 		}
 		return s.sync.DeleteConflict(ctx, syncID)
 	})
+}
+
+// lastChange es la fecha del último cambio de una memoria: su edición o su borrado.
+func lastChange(m domain.Memory) time.Time {
+	if m.DeletedAt != nil && m.DeletedAt.After(m.UpdatedAt) {
+		return *m.DeletedAt
+	}
+	return m.UpdatedAt
+}
+
+// republish fecha el estado local (vivo o borrado) después de su último cambio y de after, y lo encola.
+func (s *SyncService) republish(ctx context.Context, syncID string, after time.Time) error {
+	local, err := s.memories.GetBySyncIDAny(ctx, syncID)
+	if err != nil || local == nil {
+		return err
+	}
+	at := laterThan(s.now().UTC(), lastChange(*local), after)
+	op := domain.SyncOpUpsert
+	if local.IsDeleted() {
+		op = domain.SyncOpDelete
+		// SoftDelete solo actúa sobre filas vivas: se revive dentro de la transacción para refecharla.
+		if err := s.memories.Restore(ctx, local.ID, at); err != nil {
+			return err
+		}
+		if err := s.memories.SoftDelete(ctx, local.ID, at); err != nil {
+			return err
+		}
+	} else {
+		local.UpdatedAt = at
+		if _, err := s.memories.Update(ctx, local.ID, *local); err != nil {
+			return err
+		}
+	}
+	payload, err := marshalMemoryPayload(*local)
+	if err != nil {
+		return err
+	}
+	return s.sync.EnqueueMutation(ctx, domain.SyncMutation{
+		TargetKey: s.queueTarget, Entity: domain.SyncEntityMemory, EntityKey: syncID, Op: op,
+		Payload: payload, Source: sourceLocal, Project: local.Project, OccurredAt: at,
+	})
+}
+
+// laterThan devuelve now o, si no es posterior a todas las fechas dadas, un segundo después de la mayor.
+// Las fechas se guardan con precisión de segundos y pueden venir del reloj adelantado de otra máquina:
+// sin esto, un cambio posterior empataría o parecería más viejo, y el hub lo ignoraría.
+func laterThan(now time.Time, prev ...time.Time) time.Time {
+	for _, p := range prev {
+		if !now.Truncate(time.Second).After(p) {
+			now = p.Add(time.Second)
+		}
+	}
+	return now
 }
 
 // applyChange aplica una fila entrante al estado local con guard LWW. Devuelve applied=true si
@@ -399,7 +583,7 @@ func (s *SyncService) applyChange(ctx context.Context, ch ports.Change, force bo
 		if !force && !existing.UpdatedAt.Before(ch.UpdatedAt) {
 			return false, false, nil // guard LWW: lo local es igual o más nuevo → no se borra
 		}
-		return true, false, s.memories.SoftDelete(ctx, existing.ID)
+		return true, false, s.memories.SoftDelete(ctx, existing.ID, ch.UpdatedAt)
 	}
 
 	incoming, err := unmarshalMemoryPayload(ch.Payload)
@@ -419,7 +603,7 @@ func (s *SyncService) applyChange(ctx context.Context, ch ports.Change, force bo
 			return false, false, nil // la versión remota es la que se borró aquí (o más vieja): sigue borrada
 		}
 		// Edición remota posterior al borrado local: se revive la fila y se le aplica el entrante.
-		if err := s.memories.Restore(ctx, existing.ID); err != nil {
+		if err := s.memories.Restore(ctx, existing.ID, incoming.UpdatedAt); err != nil {
 			return false, false, err
 		}
 		incoming.ID = existing.ID
@@ -456,9 +640,14 @@ const fullPushPage = pushBatchLimit
 // borradas como tombstone), sin mirar la cola. Es la reposición para los casos en que la cola no basta:
 // memorias anteriores a la cola o cuyas mutaciones ya se purgaron, un hub nuevo o un hub que perdió su
 // historial. Es idempotente: el hub arbitra por LWW, así que reenviar lo que ya tiene no cambia nada.
-func (s *SyncService) FullPush(ctx context.Context) (PushResult, error) {
+//
+// Solo si todos los lotes llegaron al mismo hub se anota como publicado; si se reinició a medias, la
+// siguiente sincronización lo repite. pulledHubID es el hub que informó el Pull: vale cuando no hay
+// memorias y, por tanto, no viaja ningún lote.
+func (s *SyncService) FullPush(ctx context.Context, pulledHubID string) (PushResult, error) {
 	total := 0
 	after := ""
+	published := pulledHubID
 	for {
 		page, err := s.memories.ListForSync(ctx, after, fullPushPage)
 		if err != nil {
@@ -488,12 +677,23 @@ func (s *SyncService) FullPush(ctx context.Context) (PushResult, error) {
 				Key: m.SyncID, Op: domain.SyncOpUpsert, Payload: payload, UpdatedAt: m.UpdatedAt, Project: m.Project,
 			})
 		}
-		if err := s.client.Push(ctx, syncNamespaceMemory, s.hubToken, changes); err != nil {
+		hubID, err := s.client.Push(ctx, syncNamespaceMemory, s.hubToken, changes)
+		if err != nil {
 			return PushResult{}, err
+		}
+		if total == 0 {
+			published = hubID // primer lote
+		} else if hubID != published {
+			published = ""
 		}
 		total += len(changes)
 		if len(page) < fullPushPage {
 			break
+		}
+	}
+	if published != "" {
+		if err := s.sync.SetPublishedHubID(ctx, s.cursorKey, published); err != nil {
+			return PushResult{}, err
 		}
 	}
 	return PushResult{Count: total}, nil
@@ -522,12 +722,11 @@ type SyncReport struct {
 // Sync es el sync MANUAL completo (CLI y MCP): sube la cola, baja lo ajeno y se repone solo cuando hace
 // falta. La reposición completa (FullPush) ocurre:
 //   - si se pide (Full),
-//   - en el PRIMER sync contra este hub (cursor 0): la cola solo tiene lo cambiado desde que existe, así
-//     que sin esto las memorias más viejas nunca llegarían al hub,
-//   - si el hub avisa que perdió su historial (HubReset): lo ya confirmado desde aquí puede faltarle.
+//   - si este hub todavía no tiene todas las memorias de esta máquina (published_hub_id distinto de su
+//     hub_id): es el primer sync o el hub perdió su historial,
+//   - con un hub antiguo, que no se identifica: en el primer sync (cursor 0) o si el cursor retrocede.
 //
-// En el primer sync la reposición va ANTES del pull, así el pull ya trae el cursor que cubre lo recién
-// publicado y el siguiente sync no se cree "primero" otra vez.
+// Solo publica todo un sync que sube y baja (ver pullAndPublish).
 func (s *SyncService) Sync(ctx context.Context, opts SyncOptions) (SyncReport, error) {
 	if opts.Full {
 		opts.Push, opts.Pull = true, true
@@ -540,57 +739,68 @@ func (s *SyncService) Sync(ctx context.Context, opts SyncOptions) (SyncReport, e
 		}
 		rep.Pushed = res.Count
 	}
-
-	cursor, err := s.sync.GetCursor(ctx, s.cursorKey)
-	if err != nil {
-		return rep, err
-	}
-	switch {
-	case opts.Full:
-		rep.FullReason = "pedida"
-	case opts.Push && opts.Pull && cursor == 0:
-		rep.FullReason = "primer sync con este hub"
-	}
-	if rep.FullReason != "" {
-		if opts.Full {
-			// Bajar el feed entero de nuevo: repara memorias que falten aquí aunque el cursor diga lo contrario.
-			if err := s.sync.SetCursor(ctx, s.cursorKey, 0); err != nil {
-				return rep, err
-			}
-		}
-		res, err := s.FullPush(ctx)
-		if err != nil {
-			return rep, err
-		}
-		rep.FullPushed = res.Count
-	}
-
 	if !opts.Pull {
 		return rep, nil
 	}
-	pull, err := s.Pull(ctx)
-	if err != nil {
+
+	if !opts.Push {
+		pull, err := s.Pull(ctx)
+		rep.Pull = pull
 		return rep, err
 	}
-	rep.Pull = pull
-	if pull.HubReset && opts.Push && rep.FullReason == "" {
-		rep.FullReason = "el hub perdió su historial"
-		res, err := s.FullPush(ctx)
+	forced := ""
+	var protected PullResult
+	if opts.Full {
+		forced = reasonRequested
+		state, err := s.sync.GetCursor(ctx, s.cursorKey)
 		if err != nil {
 			return rep, err
 		}
-		rep.FullPushed = res.Count
+		// Con un cursor anterior a v11, Pull distingue lo ya recibido para no pisar decisiones locales
+		// (ver unknownOrigin). Hay que hacerlo antes de olvidar ese cursor.
+		if state.Cursor > 0 && state.HubID == "" {
+			if protected, err = s.Pull(ctx); err != nil {
+				return rep, err
+			}
+			protected.Conflicts = 0 // siguen en la bandeja: la bajada completa los vuelve a contar
+		}
+		// Se olvidan el cursor (para bajar el feed entero y reponer lo que falte aquí) y la marca de
+		// publicado (si algo falla a medias, la siguiente sincronización lo repite).
+		if err := s.sync.SetCursor(ctx, s.cursorKey, 0, ""); err != nil {
+			return rep, err
+		}
+		if err := s.sync.SetPublishedHubID(ctx, s.cursorKey, ""); err != nil {
+			return rep, err
+		}
 	}
-	return rep, nil
+	pushed := rep.Pushed
+	rep, err := s.pullAndPublish(ctx, forced)
+	rep.Pushed = pushed
+	rep.Pull = mergePulls(protected, rep.Pull)
+	return rep, err
+}
+
+// mergePulls suma la segunda bajada a la primera sin perder lo que esta ya informó.
+func mergePulls(first, second PullResult) PullResult {
+	second.Applied += first.Applied
+	second.Conflicts += first.Conflicts
+	second.SchemaDrift += first.SchemaDrift
+	second.HubReset = second.HubReset || first.HubReset
+	return second
 }
 
 // SyncStatus es la foto del estado del sync para diagnóstico (`kandel sync status`).
 type SyncStatus struct {
-	PendingMemories int   // mutaciones de memorias sin subir
-	PendingOther    int   // mutaciones de otras entidades (sesiones, prompts): se drenan pero no viajan
-	Cursor          int64 // último server_seq del hub aplicado aquí (0 = nunca se bajó de este hub)
-	Conflicts       int   // ediciones concurrentes pendientes de resolver
-	HubErr          error // nil si el hub respondió al ping
+	PendingMemories int    // mutaciones de memorias sin subir
+	PendingOther    int    // mutaciones de otras entidades (sesiones, prompts): se drenan pero no viajan
+	Cursor          int64  // último server_seq del hub aplicado aquí (0 = nunca se bajó de este hub)
+	Conflicts       int    // ediciones concurrentes pendientes de resolver
+	HubErr          error  // nil si el hub respondió al ping
+	HubMode         string // modo que informa el hub; vacío si es un hub anterior o no respondió
+	// HubID y PublishedHubID son lo recordado de la última sincronización (ver ports.SyncCursor): si
+	// coinciden, ese hub recibió todas las memorias de esta máquina.
+	HubID          string
+	PublishedHubID string
 }
 
 // Status reúne el estado local del sync y comprueba que el hub responda. Un hub caído no es error de
@@ -608,12 +818,15 @@ func (s *SyncService) Status(ctx context.Context) (SyncStatus, error) {
 			st.PendingOther += n
 		}
 	}
-	if st.Cursor, err = s.sync.GetCursor(ctx, s.cursorKey); err != nil {
+	state, err := s.sync.GetCursor(ctx, s.cursorKey)
+	if err != nil {
 		return st, err
 	}
+	st.Cursor = state.Cursor
+	st.HubID, st.PublishedHubID = state.HubID, state.PublishedHubID
 	if st.Conflicts, err = s.sync.CountConflicts(ctx, ""); err != nil {
 		return st, err
 	}
-	st.HubErr = s.client.Ping(ctx)
+	st.HubMode, st.HubErr = s.client.Ping(ctx)
 	return st, nil
 }

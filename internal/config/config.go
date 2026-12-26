@@ -20,7 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Key describe una opción configurable de kandel. El mismo valor sirve para resolverla (File+Env) y
@@ -113,15 +115,27 @@ var (
 	// profundidad contra fuerza bruta sobre el token). "0" lo desactiva. Solo para `serve --sync-hub`.
 	SyncHubRate = Key{File: "sync_hub_rate", Env: "KANDEL_SYNC_HUB_RATE", Default: "120",
 		Doc: "límite de peticiones por minuto por IP del hub (rate limit); 0 desactiva; solo `serve --sync-hub`"}
+	// SyncHubMode elige dónde guarda el hub: "relay" (puente, solo en RAM) o "backup" (en hub.db). El
+	// default es backup para no cambiar las instalaciones existentes. El flag --mode tiene prioridad.
+	SyncHubMode = Key{File: "sync_hub_mode", Env: "KANDEL_SYNC_HUB_MODE", Default: HubModeBackup,
+		Doc: "modo del hub: backup (guarda en hub.db) o relay (solo en RAM, se vacía al apagarlo); solo `serve --sync-hub`"}
+	// SyncHubBackupDir, SyncHubBackupInterval y SyncHubBackupKeep gobiernan las copias con fecha de
+	// hub.db. Solo en modo backup: en relay no hay nada en disco que copiar.
+	SyncHubBackupDir = Key{File: "sync_hub_backup_dir", Env: "KANDEL_SYNC_HUB_BACKUP_DIR", Default: "",
+		Doc: "carpeta de las copias con fecha del hub; vacío = <datos>/hub-backups; la usan `serve --sync-hub` (modo backup) y `kandel hub backup`"}
+	SyncHubBackupInterval = Key{File: "sync_hub_backup_interval", Env: "KANDEL_SYNC_HUB_BACKUP_INTERVAL", Default: "24h",
+		Doc: "cada cuánto copia el hub su base (p. ej. 12h, 24h); 0 desactiva; solo `serve --sync-hub` en modo backup"}
+	SyncHubBackupKeep = Key{File: "sync_hub_backup_keep", Env: "KANDEL_SYNC_HUB_BACKUP_KEEP", Default: "14",
+		Doc: "cuántas copias con fecha se conservan (mínimo 1); solo `serve --sync-hub` en modo backup"}
 	// SyncAuto habilita los disparadores automáticos de sync (push al cerrar la sesión, pull al
-	// iniciarla y push periódico del daemon). Opt-in a propósito: red en cada sesión no es para todos.
+	// iniciarla y sincronización periódica del daemon). Opt-in a propósito: red en cada sesión no es para todos.
 	// Vacío/false = solo los caminos manuales (CLI/MCP). Requiere además SyncURL + SyncToken.
 	SyncAuto = Key{File: "sync_auto", Env: "KANDEL_SYNC_AUTO", Default: "",
 		Doc: "disparadores automáticos de sync (push al cerrar, pull al iniciar, timer); 'true' los activa; vacío = solo manual"}
-	// SyncInterval es cada cuánto el daemon hace el push periódico (red de seguridad si el Stop hook no
+	// SyncInterval es cada cuánto sincroniza el daemon (sube y baja; red de seguridad si el Stop hook no
 	// dispara). Solo activo con SyncAuto. Vacío = default (5m); "0" desactiva el timer.
 	SyncInterval = Key{File: "sync_interval", Env: "KANDEL_SYNC_INTERVAL", Default: "",
-		Doc: "intervalo del push periódico del daemon (p. ej. 5m); vacío = default (5m); 0 desactiva"}
+		Doc: "intervalo de la sincronización periódica del daemon (p. ej. 5m); vacío = default (5m); 0 desactiva"}
 	// LogDir es el directorio de logs; vacío = ~/.kandel/logs.
 	LogDir = Key{File: "log_dir", Env: "KANDEL_LOG_DIR", Default: "",
 		Doc: "directorio de logs; vacío = ~/.kandel/logs"}
@@ -180,7 +194,7 @@ var (
 
 // Keys es el registro completo, en orden de aparición en el archivo generado.
 var Keys = []Key{
-	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncAuto, SyncInterval, LogDir,
+	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncHubMode, SyncHubBackupDir, SyncHubBackupInterval, SyncHubBackupKeep, SyncAuto, SyncInterval, LogDir,
 	ConflictCutoff, ConflictTopK, ConflictFactualCutoff, ConflictTitleCutoff, ConflictMaxAttempts, NormativeThreshold, RelevanceThreshold, RelevanceLimit, ContextJournalOpen, BackfillInterval, UpdateCheck, MaintenanceInterval, InstalledAgents, ProjectMismatchWarn,
 }
 
@@ -272,6 +286,59 @@ func SyncConfigured() bool {
 // filtrar el sync_token en texto plano.
 func ValidateSyncURL(raw string) error {
 	return validateSecureURL("de sync", SyncURL.File, raw)
+}
+
+// Modos del hub reconocidos por sync_hub_mode y por `serve --sync-hub --mode`.
+const (
+	HubModeRelay  = "relay"
+	HubModeBackup = "backup"
+)
+
+// ParseHubMode normaliza el modo del hub y rechaza uno desconocido.
+func ParseHubMode(raw string) (string, error) {
+	switch mode := strings.ToLower(strings.TrimSpace(raw)); mode {
+	case HubModeRelay, HubModeBackup:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("modo del hub desconocido %q: usa %s o %s", raw, HubModeRelay, HubModeBackup)
+	}
+}
+
+// HubBackupDir devuelve, como ruta absoluta, la carpeta de las copias con fecha del hub.
+func HubBackupDir() (string, error) {
+	dir := Resolve(SyncHubBackupDir)
+	if dir == "" {
+		data, err := DefaultDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(data, "hub-backups")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("%s inválida %q: %w", SyncHubBackupDir.File, dir, err)
+	}
+	return abs, nil
+}
+
+// ParseHubBackupInterval interpreta sync_hub_backup_interval; 0 desactiva las copias automáticas.
+func ParseHubBackupInterval(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("%s inválido %q: usa una duración como 24h, o 0 para desactivar las copias",
+			SyncHubBackupInterval.File, raw)
+	}
+	return d, nil
+}
+
+// ParseHubBackupKeep interpreta sync_hub_backup_keep. Exige al menos 1: con 0 se borraría la copia
+// recién hecha.
+func ParseHubBackupKeep(raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%s inválido %q: usa un número entero de 1 o más", SyncHubBackupKeep.File, raw)
+	}
+	return n, nil
 }
 
 // Proveedores de embeddings reconocidos por embed_provider.

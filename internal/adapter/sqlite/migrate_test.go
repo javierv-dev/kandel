@@ -4,6 +4,8 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+
+	"github.com/javierv-dev/kandel/internal/ports"
 )
 
 // latestVersion es la versión de esquema más alta declarada en migrations.
@@ -144,6 +146,8 @@ func TestMigrateV8PreservaLaTelemetriaExistente(t *testing.T) {
 	}
 	// Devuelve la base al esquema v7, retirando también los objetos introducidos después de v8.
 	for _, stmt := range []string{
+		`ALTER TABLE sync_cursor DROP COLUMN hub_id`,
+		`ALTER TABLE sync_cursor DROP COLUMN published_hub_id`,
 		`ALTER TABLE memories DROP COLUMN unknown_fields`,
 		`DROP TABLE handoff_resumptions`,
 		`DROP TABLE handoff_checkpoints`,
@@ -180,5 +184,49 @@ func TestMigrateV8PreservaLaTelemetriaExistente(t *testing.T) {
 	}
 	if got.InjectedSince() != 3 {
 		t.Errorf("sin línea base el 'desde' debe coincidir con el total (3), fue %d", got.InjectedSince())
+	}
+}
+
+// TestMigrateV11ConservaCursoresYDatos: el cursor de una base v10 sobrevive y queda sin hub conocido.
+func TestMigrateV11ConservaCursoresYDatos(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v10.db")
+
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open (1): %v", err)
+	}
+	id := addMemoryForUsage(t, db, "memoria previa")
+	for _, stmt := range []string{
+		`ALTER TABLE sync_cursor DROP COLUMN hub_id`,
+		`ALTER TABLE sync_cursor DROP COLUMN published_hub_id`,
+		`INSERT INTO sync_cursor (target, cursor) VALUES ('hub:uno', 42), ('remote', 7)`,
+		`PRAGMA user_version = 10`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("preparar base v10 (%s): %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db2, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open (2) debía migrar v10→v11: %v", err)
+	}
+	t.Cleanup(func() { db2.Close() })
+	if v, _ := db2.schemaVersion(ctx); v != latestVersion() {
+		t.Fatalf("user_version = %d, se esperaba %d", v, latestVersion())
+	}
+	for target, cursor := range map[string]int64{"hub:uno": 42, "remote": 7} {
+		got, err := NewSyncRepo(db2).GetCursor(ctx, target)
+		if err != nil || got != (ports.SyncCursor{Cursor: cursor}) {
+			t.Errorf("%s: %+v, %v; se esperaba cursor %d sin hub", target, got, err, cursor)
+		}
+	}
+	m, err := NewMemoryRepo(db2).Get(ctx, id)
+	if err != nil || m == nil || m.Title != "memoria previa" {
+		t.Errorf("la memoria previa debe conservarse: %+v, %v", m, err)
 	}
 }

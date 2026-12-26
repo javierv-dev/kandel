@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/javierv-dev/kandel/internal/domain"
+	"github.com/javierv-dev/kandel/internal/ports"
 )
 
 func sampleMutation(entityKey string) domain.SyncMutation {
@@ -118,29 +119,42 @@ func TestSyncCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCursor inicial: %v", err)
 	}
-	if got != 0 {
-		t.Errorf("un destino nuevo debe tener cursor 0, fue %d", got)
+	if got != (ports.SyncCursor{}) {
+		t.Errorf("un destino nuevo debe tener el cursor vacío, fue %+v", got)
 	}
 
 	// SetCursor guarda y GetCursor lo devuelve.
-	if err := repo.SetCursor(ctx, "remote", 42); err != nil {
+	if err := repo.SetCursor(ctx, "remote", 42, "hub-a"); err != nil {
 		t.Fatalf("SetCursor: %v", err)
 	}
-	if got, _ := repo.GetCursor(ctx, "remote"); got != 42 {
-		t.Errorf("cursor esperado 42, fue %d", got)
+	if got, _ := repo.GetCursor(ctx, "remote"); got != (ports.SyncCursor{Cursor: 42, HubID: "hub-a"}) {
+		t.Errorf("cursor esperado 42 de hub-a, fue %+v", got)
+	}
+
+	// La marca de publicado se guarda sin alterar el cursor ni su hub.
+	if err := repo.SetPublishedHubID(ctx, "remote", "hub-a"); err != nil {
+		t.Fatalf("SetPublishedHubID: %v", err)
 	}
 
 	// SetCursor de nuevo sobreescribe (upsert, no inserta duplicado).
-	if err := repo.SetCursor(ctx, "remote", 100); err != nil {
+	if err := repo.SetCursor(ctx, "remote", 100, "hub-b"); err != nil {
 		t.Fatalf("SetCursor upsert: %v", err)
 	}
-	if got, _ := repo.GetCursor(ctx, "remote"); got != 100 {
-		t.Errorf("cursor esperado 100 tras upsert, fue %d", got)
+	want := ports.SyncCursor{Cursor: 100, HubID: "hub-b", PublishedHubID: "hub-a"}
+	if got, _ := repo.GetCursor(ctx, "remote"); got != want {
+		t.Errorf("tras el upsert se esperaba %+v (sin tocar lo publicado), fue %+v", want, got)
 	}
 
 	// Los destinos son independientes.
-	if got, _ := repo.GetCursor(ctx, "otro"); got != 0 {
-		t.Errorf("otro destino debe seguir en 0, fue %d", got)
+	// Se puede anotar lo publicado en un destino sin cursor todavía.
+	if err := repo.SetPublishedHubID(ctx, "nuevo", "hub-a"); err != nil {
+		t.Fatalf("SetPublishedHubID sin fila: %v", err)
+	}
+	if got, _ := repo.GetCursor(ctx, "nuevo"); got != (ports.SyncCursor{PublishedHubID: "hub-a"}) {
+		t.Errorf("destino nuevo con publicado: %+v", got)
+	}
+	if got, _ := repo.GetCursor(ctx, "otro"); got != (ports.SyncCursor{}) {
+		t.Errorf("otro destino debe seguir vacío, fue %+v", got)
 	}
 }
 

@@ -127,6 +127,7 @@ func (f *fakeConflict) RecordVerdict(_ context.Context, _, _ int64, _ domain.Ver
 
 // fakeSync registra las llamadas de sincronización.
 type fakeSync struct {
+	autoErr            error // error que devuelve AutoSync
 	pushResult         service.PushResult
 	pullResult         service.PullResult
 	conflicts          []domain.SyncConflict
@@ -168,6 +169,13 @@ func (f *fakeSync) AutoPush(context.Context) (service.PushResult, bool, error) {
 func (f *fakeSync) AutoPull(context.Context) (service.PullResult, bool, error) {
 	f.pulled = true
 	return f.pullResult, false, nil
+}
+func (f *fakeSync) AutoSync(ctx context.Context) (service.SyncReport, bool, error) {
+	if f.autoErr != nil {
+		return service.SyncReport{}, false, f.autoErr
+	}
+	rep, err := f.Sync(ctx, service.SyncOptions{Push: true, Pull: true})
+	return rep, false, err
 }
 func (f *fakeSync) ListConflicts(context.Context) ([]domain.SyncConflict, error) {
 	return f.conflicts, nil
@@ -578,7 +586,7 @@ func TestSyncStatus(t *testing.T) {
 		t.Fatalf("sync status devolvió error: %v", err)
 	}
 	got := out.String()
-	for _, want := range []string{"http://localhost:8766", "43 caracteres", "el hub responde", "4 memoria(s)", "nunca se sincronizó", "1 pendiente"} {
+	for _, want := range []string{"http://localhost:8766", "43 caracteres", "el hub responde", "4 memoria(s)", "todavía no se bajó nada", "1 pendiente"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("status debe incluir %q:\n%s", want, got)
 		}

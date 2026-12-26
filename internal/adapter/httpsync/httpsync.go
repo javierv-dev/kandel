@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -110,18 +111,24 @@ type pullResponse struct {
 	Changes []wireChange `json:"changes"`
 	Cursor  int64        `json:"cursor"`
 	More    bool         `json:"more,omitempty"`  // quedan filas: pedir la siguiente página
-	Reset   bool         `json:"reset,omitempty"` // el cursor local iba por delante del hub
+	Reset   bool         `json:"reset,omitempty"` // el hub sirvió desde 0
+	HubID   string       `json:"hub_id,omitempty"`
+}
+
+// pushResponse es el cuerpo de la respuesta de POST .../changes (solo lo que el cliente usa).
+type pushResponse struct {
+	HubID string `json:"hub_id"`
 }
 
 // Push envía las filas cambiadas al hub. Un lote vacío no viaja (no-op): el servicio ya filtra por la
 // cola, pero lo defendemos aquí para no gastar un viaje de red. Valida antes el transporte para no
 // exponer nunca el token por HTTP sin cifrar fuera de loopback.
-func (c *Client) Push(ctx context.Context, ns, target string, changes []ports.Change) error {
+func (c *Client) Push(ctx context.Context, ns, target string, changes []ports.Change) (string, error) {
 	if err := ValidateHubURL(c.host); err != nil {
-		return err
+		return "", err
 	}
 	if len(changes) == 0 {
-		return nil
+		return "", nil
 	}
 	body := pushRequest{Changes: make([]wireChange, len(changes))}
 	for i, ch := range changes {
@@ -135,26 +142,32 @@ func (c *Client) Push(ctx context.Context, ns, target string, changes []ports.Ch
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
-		return fmt.Errorf("httpsync: serializar push: %w", err)
+		return "", fmt.Errorf("httpsync: serializar push: %w", err)
 	}
 
 	endpoint := c.changesURL(ns, target)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("httpsync: construir push: %w", err)
+		return "", fmt.Errorf("httpsync: construir push: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+target)
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
+		return "", fmt.Errorf("httpsync: llamar a %s: %w", c.host, withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return statusError("push", resp)
+		return "", statusError("push", resp)
 	}
-	return nil
+	// El 200 ya confirma la subida: un cuerpo ilegible solo deja el hub sin identificar, y sin
+	// identificar no se da nada por publicado.
+	var parsed pushResponse
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", nil
+	}
+	return parsed.HubID, nil
 }
 
 // pullPageLimit es cuántas filas pide el cliente por página. El hub puede servir menos (tiene su
@@ -167,23 +180,33 @@ const maxPullPages = 10000
 
 // Pull pide al hub las filas con server_seq > cursor y devuelve el nuevo cursor. Recorre todas las
 // páginas que el hub sirva (more=true) en esta misma llamada, así un arranque en frío con miles de
-// memorias baja completo sin respuestas gigantes. Si el hub responde reset (el cursor local iba por
-// delante del hub), el cursor devuelto queda MENOR que el de entrada: el servicio lo interpreta como
-// hub reiniciado. Valida antes el transporte para no exponer nunca el token por HTTP sin cifrar fuera
-// de loopback.
-func (c *Client) Pull(ctx context.Context, ns, target string, cursor int64) ([]ports.Change, int64, error) {
+// memorias baja completo sin respuestas gigantes. Cada página se pide con el hub_id de la anterior: si
+// el hub cambia a media descarga, se sigue desde 0 en el nuevo (su cursor no sirve allí) y se marca
+// Reset. Valida antes el transporte para no exponer nunca el token por HTTP sin cifrar fuera de
+// loopback.
+func (c *Client) Pull(ctx context.Context, ns, target string, cursor int64, hubID string) (ports.PullResponse, error) {
 	if err := ValidateHubURL(c.host); err != nil {
-		return nil, 0, err
+		return ports.PullResponse{}, err
 	}
-	var out []ports.Change
-	next := cursor
-	for range maxPullPages {
-		page, err := c.pullPage(ctx, ns, target, next)
+	var out ports.PullResponse
+	next, known := cursor, hubID
+	for i := range maxPullPages {
+		page, err := c.pullPage(ctx, ns, target, next, known)
 		if err != nil {
-			return nil, 0, err
+			return ports.PullResponse{}, err
 		}
+		// Solo entre páginas: en la primera, un hub sin hub_id es un hub antiguo y decide el cursor.
+		if i > 0 && page.HubID != known {
+			out.Reset = true
+			if !page.Reset && next > 0 {
+				// Esta página se pidió con el cursor del hub anterior: se descarta y se vuelve a pedir.
+				next, known = 0, page.HubID
+				continue
+			}
+		}
+		known = page.HubID
 		for _, wc := range page.Changes {
-			out = append(out, ports.Change{
+			out.Changes = append(out.Changes, ports.Change{
 				Key:       wc.Key,
 				Op:        domain.SyncOp(wc.Op),
 				Payload:   []byte(wc.Payload),
@@ -194,23 +217,26 @@ func (c *Client) Pull(ctx context.Context, ns, target string, cursor int64) ([]p
 		if page.Reset {
 			// El hub sirvió desde 0: lo acumulado antes (si lo hubo) sigue siendo válido, y se continúa
 			// desde el cursor que devolvió el hub.
-			next = page.Cursor
+			out.Reset = true
 		} else if page.Cursor <= next && page.More {
-			return nil, 0, fmt.Errorf("httpsync: pull: el hub indicó más páginas sin avanzar el cursor (%d)", next)
-		} else {
-			next = page.Cursor
+			return ports.PullResponse{}, fmt.Errorf("httpsync: pull: el hub indicó más páginas sin avanzar el cursor (%d)", next)
 		}
+		next = page.Cursor
 		if !page.More {
-			return out, next, nil
+			out.Cursor, out.HubID = next, known
+			return out, nil
 		}
 	}
-	return nil, 0, fmt.Errorf("httpsync: pull: demasiadas páginas (más de %d)", maxPullPages)
+	return ports.PullResponse{}, fmt.Errorf("httpsync: pull: demasiadas páginas (más de %d)", maxPullPages)
 }
 
 // pullPage pide una sola página de filas al hub.
-func (c *Client) pullPage(ctx context.Context, ns, target string, cursor int64) (pullResponse, error) {
+func (c *Client) pullPage(ctx context.Context, ns, target string, cursor int64, hubID string) (pullResponse, error) {
 	endpoint := c.changesURL(ns, target) + "?since=" + strconv.FormatInt(cursor, 10) +
 		"&limit=" + strconv.Itoa(pullPageLimit)
+	if hubID != "" {
+		endpoint += "&hub_id=" + url.QueryEscape(hubID)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return pullResponse{}, fmt.Errorf("httpsync: construir pull: %w", err)
@@ -219,7 +245,7 @@ func (c *Client) pullPage(ctx context.Context, ns, target string, cursor int64) 
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return pullResponse{}, fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
+		return pullResponse{}, fmt.Errorf("httpsync: llamar a %s: %w", c.host, withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -233,24 +259,42 @@ func (c *Client) pullPage(ctx context.Context, ns, target string, cursor int64) 
 }
 
 // Ping comprueba que el hub responde (GET /healthz, sin token). Sirve para diagnosticar la conexión
-// (`kandel sync status`) sin tocar datos. Valida antes el transporte como Push/Pull.
-func (c *Client) Ping(ctx context.Context) error {
+// (`kandel sync status`) sin tocar datos. Valida antes el transporte como Push/Pull. Devuelve el modo
+// que informa el hub.
+func (c *Client) Ping(ctx context.Context) (string, error) {
 	if err := ValidateHubURL(c.host); err != nil {
-		return err
+		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.host+"/healthz", nil)
 	if err != nil {
-		return fmt.Errorf("httpsync: construir ping: %w", err)
+		return "", fmt.Errorf("httpsync: construir ping: %w", err)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("httpsync: llamar a %s: %w", c.host, err)
+		return "", fmt.Errorf("httpsync: llamar a %s: %w", c.host, withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return statusError("ping", resp)
+		return "", statusError("ping", resp)
 	}
-	return nil
+	// El modo es informativo: un cuerpo que no se entiende no convierte en fallo un hub que responde.
+	var health struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&health); err != nil {
+		return "", nil
+	}
+	return health.Mode, nil
+}
+
+// withoutURL quita la URL del error de net/http: la ruta lleva el token, y el error acaba en los
+// registros y en la respuesta de mem_sync.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
 
 // changesURL arma la ruta /{ns}/{target}/changes escapando el target (es un token, puede traer

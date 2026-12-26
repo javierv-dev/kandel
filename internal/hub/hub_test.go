@@ -2,7 +2,9 @@ package hub_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -37,16 +39,27 @@ func change(key string, at time.Time, payload string) ports.Change {
 	return ports.Change{Key: key, Op: domain.SyncOpUpsert, Payload: []byte(payload), UpdatedAt: at}
 }
 
+// push y pull acortan las llamadas de las pruebas que no miran el hub_id.
+func push(ctx context.Context, cl *httpsync.Client, ns, token string, changes []ports.Change) error {
+	_, err := cl.Push(ctx, ns, token, changes)
+	return err
+}
+
+func pull(ctx context.Context, cl *httpsync.Client, ns, token string, cursor int64) ([]ports.Change, int64, error) {
+	res, err := cl.Pull(ctx, ns, token, cursor, "")
+	return res.Changes, res.Cursor, err
+}
+
 func TestEndToEndPushPullCursor(t *testing.T) {
 	cl, cleanup := newHubServer(t)
 	defer cleanup()
 	ctx := context.Background()
 	base := time.Date(2026, 7, 7, 10, 0, 0, 0, time.UTC)
 
-	if err := cl.Push(ctx, "memory", "tok", []ports.Change{change("a", base, `{"n":1}`), change("b", base, `{"n":2}`)}); err != nil {
+	if err := push(ctx, cl, "memory", "tok", []ports.Change{change("a", base, `{"n":1}`), change("b", base, `{"n":2}`)}); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
-	changes, cursor, err := cl.Pull(ctx, "memory", "tok", 0)
+	changes, cursor, err := pull(ctx, cl, "memory", "tok", 0)
 	if err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
@@ -59,7 +72,7 @@ func TestEndToEndPushPullCursor(t *testing.T) {
 	}
 
 	// Pull incremental desde el cursor: nada nuevo.
-	changes, cursor, err = cl.Pull(ctx, "memory", "tok", cursor)
+	changes, cursor, err = pull(ctx, cl, "memory", "tok", cursor)
 	if err != nil {
 		t.Fatalf("Pull incremental: %v", err)
 	}
@@ -68,10 +81,10 @@ func TestEndToEndPushPullCursor(t *testing.T) {
 	}
 
 	// Un cambio más, otra máquina lo baja incremental.
-	if err := cl.Push(ctx, "memory", "tok", []ports.Change{change("c", base, `{"n":3}`)}); err != nil {
+	if err := push(ctx, cl, "memory", "tok", []ports.Change{change("c", base, `{"n":3}`)}); err != nil {
 		t.Fatalf("Push c: %v", err)
 	}
-	changes, cursor, err = cl.Pull(ctx, "memory", "tok", 2)
+	changes, cursor, err = pull(ctx, cl, "memory", "tok", 2)
 	if err != nil {
 		t.Fatalf("Pull c: %v", err)
 	}
@@ -88,15 +101,15 @@ func TestEndToEndLWWConcurrente(t *testing.T) {
 	t2 := t1.Add(time.Hour)
 
 	// Máquina A escribe la versión más nueva; máquina B, la más vieja, después.
-	if err := cl.Push(ctx, "memory", "tok", []ports.Change{change("k", t2, `"A-nuevo"`)}); err != nil {
+	if err := push(ctx, cl, "memory", "tok", []ports.Change{change("k", t2, `"A-nuevo"`)}); err != nil {
 		t.Fatalf("Push A: %v", err)
 	}
-	if err := cl.Push(ctx, "memory", "tok", []ports.Change{change("k", t1, `"B-viejo"`)}); err != nil {
+	if err := push(ctx, cl, "memory", "tok", []ports.Change{change("k", t1, `"B-viejo"`)}); err != nil {
 		t.Fatalf("Push B: %v", err)
 	}
 
 	// Una tercera máquina baja el estado: gana la edición con updated_at mayor.
-	changes, _, err := cl.Pull(ctx, "memory", "tok", 0)
+	changes, _, err := pull(ctx, cl, "memory", "tok", 0)
 	if err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
@@ -114,11 +127,11 @@ func TestColdStartTraeEstadoActual(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 7, 7, 10, 0, 0, 0, time.UTC)
 
-	if err := cl.Push(ctx, "memory", "tok", []ports.Change{change("a", base, `"x"`), change("b", base, `"y"`)}); err != nil {
+	if err := push(ctx, cl, "memory", "tok", []ports.Change{change("a", base, `"x"`), change("b", base, `"y"`)}); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
 	// Máquina nueva con cursor=0 → estado actual completo (una fila por key viva).
-	changes, cursor, err := cl.Pull(ctx, "memory", "tok", 0)
+	changes, cursor, err := pull(ctx, cl, "memory", "tok", 0)
 	if err != nil {
 		t.Fatalf("Pull frío: %v", err)
 	}
@@ -218,7 +231,7 @@ func TestHealthzSinToken(t *testing.T) {
 		t.Fatalf("healthz debe dar 200 sin token, dio %d", resp.StatusCode)
 	}
 	// El cliente real lo usa como Ping.
-	if err := httpsync.NewClient(base).Ping(context.Background()); err != nil {
+	if _, err := httpsync.NewClient(base).Ping(context.Background()); err != nil {
 		t.Fatalf("Ping contra el hub real: %v", err)
 	}
 }
@@ -239,7 +252,7 @@ func TestFilasInvalidasDan400(t *testing.T) {
 		}
 	}
 	// Y nada de eso quedó guardado.
-	changes, _, err := httpsync.NewClient(base).Pull(context.Background(), "memory", "tok", 0)
+	changes, _, err := pull(context.Background(), httpsync.NewClient(base), "memory", "tok", 0)
 	if err != nil || len(changes) != 0 {
 		t.Fatalf("las filas inválidas no deben guardarse: %d cambios, err %v", len(changes), err)
 	}
@@ -273,10 +286,10 @@ func TestPullPaginadoTraeTodoConElClienteReal(t *testing.T) {
 	for i := range n {
 		batch = append(batch, change(fmt.Sprintf("k%04d", i), at, `{"i":1}`))
 	}
-	if err := cl.Push(ctx, "memory", "tok", batch); err != nil {
+	if err := push(ctx, cl, "memory", "tok", batch); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
-	changes, cursor, err := cl.Pull(ctx, "memory", "tok", 0)
+	changes, cursor, err := pull(ctx, cl, "memory", "tok", 0)
 	if err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
@@ -289,15 +302,103 @@ func TestHubReiniciadoDevuelveCursorMenor(t *testing.T) {
 	cl := httpsync.NewClient(newRawHub(t))
 	ctx := context.Background()
 	at := time.Date(2026, 7, 7, 10, 0, 0, 0, time.UTC)
-	if err := cl.Push(ctx, "memory", "tok", []ports.Change{change("a", at, `{}`)}); err != nil {
+	if err := push(ctx, cl, "memory", "tok", []ports.Change{change("a", at, `{}`)}); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
 	// El cliente cree ir por el 300 (de un hub anterior): recibe todo desde 0 y un cursor menor.
-	changes, cursor, err := cl.Pull(ctx, "memory", "tok", 300)
+	changes, cursor, err := pull(ctx, cl, "memory", "tok", 300)
 	if err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
 	if len(changes) != 1 || cursor != 1 {
 		t.Fatalf("un hub reiniciado debe servir desde 0: %d cambios cursor %d", len(changes), cursor)
+	}
+}
+
+// TestHubIDYReset cubre el contrato de red: sin hub_id (cliente antiguo) manda el cursor; con un hub_id
+// ajeno se sirve desde 0 sea cual sea el cursor.
+func TestHubIDYReset(t *testing.T) {
+	store, err := sqlite.OpenHubStore(context.Background(), filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("OpenHubStore: %v", err)
+	}
+	defer store.Close()
+	srv := httptest.NewServer(hub.Handler(store))
+	defer srv.Close()
+
+	call := func(method, query, body string) (res struct {
+		Changes []struct{ Key string } `json:"changes"`
+		Reset   bool                   `json:"reset"`
+		HubID   string                 `json:"hub_id"`
+	}) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+"/memory/tok/changes"+query, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, query, err)
+		}
+		defer resp.Body.Close()
+		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s: %s, %v", method, query, resp.Status, err)
+		}
+		return res
+	}
+
+	row := func(key string) string {
+		return `{"key":"` + key + `","op":"upsert","payload":{},"updated_at":"2026-07-07T10:00:00Z"}`
+	}
+	pushed := call(http.MethodPost, "", `{"changes":[`+row("a")+`,`+row("b")+`]}`)
+	if store.ID() == "" || pushed.HubID != store.ID() {
+		t.Fatalf("la subida debía responder el hub_id %q: %q", store.ID(), pushed.HubID)
+	}
+
+	for _, tc := range []struct {
+		query string
+		rows  int
+		reset bool
+	}{
+		{"?since=1", 1, false},
+		{"?since=1&hub_id=" + store.ID(), 1, false},
+		{"?since=1&hub_id=otro", 2, true},
+		{"?since=0&hub_id=otro", 2, true},
+	} {
+		got := call(http.MethodGet, tc.query, "")
+		if len(got.Changes) != tc.rows || got.Reset != tc.reset || got.HubID != store.ID() {
+			t.Errorf("%s: %d fila(s), reset=%v, hub_id=%q", tc.query, len(got.Changes), got.Reset, got.HubID)
+		}
+	}
+}
+
+// TestHealthzInformaElModo: con modo lo responde y el cliente lo lee; sin modo, la respuesta es la de
+// un hub anterior.
+func TestHealthzInformaElModo(t *testing.T) {
+	cases := map[string]string{
+		"":       `{"status":"ok"}`,
+		"relay":  `{"mode":"relay","status":"ok"}`,
+		"backup": `{"mode":"backup","status":"ok"}`,
+	}
+	for mode, want := range cases {
+		srv := httptest.NewServer(hub.Handler(hub.NewMemoryStore(), hub.WithMode(mode)))
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/healthz")
+		if err != nil {
+			t.Fatalf("healthz: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("leer healthz: %v", err)
+		}
+		if got := strings.TrimSpace(string(body)); got != want {
+			t.Errorf("modo %q: cuerpo %s, se esperaba %s", mode, got, want)
+		}
+		if got, err := httpsync.NewClient(srv.URL).Ping(context.Background()); err != nil || got != mode {
+			t.Errorf("Ping: %q, %v; se esperaba %q", got, err, mode)
+		}
 	}
 }

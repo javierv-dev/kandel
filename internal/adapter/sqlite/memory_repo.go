@@ -130,11 +130,10 @@ func (r *MemoryRepo) Update(ctx context.Context, id int64, o domain.Memory) (*do
 	return r.Get(ctx, id)
 }
 
-// SoftDelete marca la memoria como borrada sin quitarla. La marca de tiempo la pone la base
-// de datos (datetime('now')): es un dato de auditoría, no una regla de dominio.
-func (r *MemoryRepo) SoftDelete(ctx context.Context, id int64) error {
-	const q = `UPDATE memories SET deleted_at = datetime('now') WHERE id = ? AND deleted_at IS NULL`
-	if _, err := execFromCtx(ctx, r.db).ExecContext(ctx, q, id); err != nil {
+// SoftDelete marca la memoria como borrada sin quitarla, con at como fecha del borrado.
+func (r *MemoryRepo) SoftDelete(ctx context.Context, id int64, at time.Time) error {
+	const q = `UPDATE memories SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`
+	if _, err := execFromCtx(ctx, r.db).ExecContext(ctx, q, formatTime(at), id); err != nil {
 		return fmt.Errorf("sqlite: soft-delete memoria: %w", err)
 	}
 	return nil
@@ -143,9 +142,15 @@ func (r *MemoryRepo) SoftDelete(ctx context.Context, id int64) error {
 // Restore revierte un soft-delete limpiando deleted_at. Solo afecta filas borradas lógicamente;
 // si no se afectó ninguna (no existe o no estaba borrada), devuelve domain.ErrNotFound. El vector
 // no se toca (el soft-delete nunca lo borró), así que la memoria vuelve a ser buscable al instante.
-func (r *MemoryRepo) Restore(ctx context.Context, id int64) error {
-	const q = `UPDATE memories SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL`
-	res, err := execFromCtx(ctx, r.db).ExecContext(ctx, q, id)
+//
+// updated_at queda siempre posterior al borrado y a la última edición, aunque caigan en el mismo
+// segundo o el reloj de la PC que borró vaya adelantado.
+func (r *MemoryRepo) Restore(ctx context.Context, id int64, at time.Time) error {
+	const q = `UPDATE memories SET
+			updated_at = max(?, datetime(deleted_at, '+1 second'), datetime(updated_at, '+1 second')),
+			deleted_at = NULL
+		WHERE id = ? AND deleted_at IS NOT NULL`
+	res, err := execFromCtx(ctx, r.db).ExecContext(ctx, q, formatTime(at), id)
 	if err != nil {
 		return fmt.Errorf("sqlite: restaurar memoria: %w", err)
 	}

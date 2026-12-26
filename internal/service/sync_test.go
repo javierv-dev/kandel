@@ -16,7 +16,7 @@ import (
 type queueSync struct {
 	pending   []domain.SyncMutation
 	acked     map[int64]bool
-	cursors   map[string]int64
+	cursors   map[string]ports.SyncCursor
 	conflicts map[string]domain.SyncConflict
 }
 
@@ -24,7 +24,7 @@ func newQueueSync(pending ...domain.SyncMutation) *queueSync {
 	return &queueSync{
 		pending:   pending,
 		acked:     map[int64]bool{},
-		cursors:   map[string]int64{},
+		cursors:   map[string]ports.SyncCursor{},
 		conflicts: map[string]domain.SyncConflict{},
 	}
 }
@@ -52,17 +52,34 @@ func (q *queueSync) CountPending(_ context.Context, _ string) (map[domain.SyncEn
 	}
 	return out, nil
 }
+func (q *queueSync) PendingMemoryKeys(_ context.Context, _ string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, m := range q.pending {
+		if !q.acked[m.Seq] && m.Entity == domain.SyncEntityMemory {
+			out[m.EntityKey] = true
+		}
+	}
+	return out, nil
+}
 func (q *queueSync) Ack(_ context.Context, _ string, seqs []int64) error {
 	for _, s := range seqs {
 		q.acked[s] = true
 	}
 	return nil
 }
-func (q *queueSync) GetCursor(_ context.Context, target string) (int64, error) {
+func (q *queueSync) GetCursor(_ context.Context, target string) (ports.SyncCursor, error) {
 	return q.cursors[target], nil
 }
-func (q *queueSync) SetCursor(_ context.Context, target string, cursor int64) error {
-	q.cursors[target] = cursor
+func (q *queueSync) SetCursor(_ context.Context, target string, cursor int64, hubID string) error {
+	c := q.cursors[target]
+	c.Cursor, c.HubID = cursor, hubID
+	q.cursors[target] = c
+	return nil
+}
+func (q *queueSync) SetPublishedHubID(_ context.Context, target, hubID string) error {
+	c := q.cursors[target]
+	c.PublishedHubID = hubID
+	q.cursors[target] = c
 	return nil
 }
 func (q *queueSync) RecordConflict(_ context.Context, c domain.SyncConflict) error {
@@ -114,15 +131,15 @@ type fakeClient struct {
 	pingErr     error
 }
 
-func (c *fakeClient) Push(_ context.Context, _, token string, changes []ports.Change) error {
+func (c *fakeClient) Push(_ context.Context, _, token string, changes []ports.Change) (string, error) {
 	c.pushedToken = token
 	c.pushed = append(c.pushed, changes)
-	return nil
+	return "", nil // como un hub antiguo: no se identifica
 }
-func (c *fakeClient) Ping(context.Context) error { return c.pingErr }
-func (c *fakeClient) Pull(_ context.Context, _, _ string, cursor int64) ([]ports.Change, int64, error) {
+func (c *fakeClient) Ping(context.Context) (string, error) { return "", c.pingErr }
+func (c *fakeClient) Pull(_ context.Context, _, _ string, cursor int64, _ string) (ports.PullResponse, error) {
 	c.gotCursor = cursor
-	return c.pullChanges, c.pullCursor, nil
+	return ports.PullResponse{Changes: c.pullChanges, Cursor: c.pullCursor}, nil
 }
 
 func memMutation(seq int64, syncID string) domain.SyncMutation {
@@ -238,7 +255,7 @@ func TestPullAppliesNewMemoryAndSetsCursor(t *testing.T) {
 	ctx := context.Background()
 	obs := newFakeObs()
 	q := newQueueSync()
-	q.SetCursor(ctx, "remote", 5)
+	q.SetCursor(ctx, "remote", 5, "")
 
 	incoming := domain.Memory{SyncID: "mem-a", Type: domain.TypeDecision, Scope: domain.ScopeProject, Title: "nuevo", Content: "c", UpdatedAt: time.Unix(1700000200, 0).UTC()}
 	client := &fakeClient{pullChanges: []ports.Change{changeFor(incoming)}, pullCursor: 9}
@@ -253,8 +270,8 @@ func TestPullAppliesNewMemoryAndSetsCursor(t *testing.T) {
 	if client.gotCursor != 5 {
 		t.Errorf("Pull debe pedir desde el cursor guardado (5), pidió %d", client.gotCursor)
 	}
-	if got, _ := q.GetCursor(ctx, "remote"); got != 9 {
-		t.Errorf("el cursor debe avanzar a 9, fue %d", got)
+	if got, _ := q.GetCursor(ctx, "remote"); got.Cursor != 9 {
+		t.Errorf("el cursor debe avanzar a 9, fue %d", got.Cursor)
 	}
 	if m, _ := obs.GetBySyncID(ctx, "mem-a"); m == nil || m.Title != "nuevo" {
 		t.Errorf("la memoria entrante debe crearse: %+v", m)
@@ -357,8 +374,8 @@ func TestPullDetectsConcurrentEditAndDoesNotOverwrite(t *testing.T) {
 		t.Errorf("la fila remota debe quedar en la bandeja de conflictos: %+v", q.conflicts)
 	}
 	// El cursor avanza igual (la fila no se pierde, está en la bandeja).
-	if got, _ := q.GetCursor(ctx, "remote"); got != 3 {
-		t.Errorf("el cursor debe avanzar a 3, fue %d", got)
+	if got, _ := q.GetCursor(ctx, "remote"); got.Cursor != 3 {
+		t.Errorf("el cursor debe avanzar a 3, fue %d", got.Cursor)
 	}
 }
 
@@ -414,14 +431,14 @@ type blockingClient struct {
 	release chan struct{}
 }
 
-func (c *blockingClient) Push(context.Context, string, string, []ports.Change) error {
+func (c *blockingClient) Push(context.Context, string, string, []ports.Change) (string, error) {
 	c.entered <- struct{}{}
 	<-c.release
-	return nil
+	return "", nil
 }
-func (c *blockingClient) Ping(context.Context) error { return nil }
-func (c *blockingClient) Pull(context.Context, string, string, int64) ([]ports.Change, int64, error) {
-	return nil, 0, nil
+func (c *blockingClient) Ping(context.Context) (string, error) { return "", nil }
+func (c *blockingClient) Pull(context.Context, string, string, int64, string) (ports.PullResponse, error) {
+	return ports.PullResponse{}, nil
 }
 
 func TestAutoPushSkipsWhenAnotherSyncRuns(t *testing.T) {
@@ -455,6 +472,9 @@ func TestAutoPushSkipsWhenAnotherSyncRuns(t *testing.T) {
 		t.Fatalf("AutoPull concurrente: %v", err)
 	} else if !skipped {
 		t.Fatal("AutoPull debe omitirse mientras el push tiene el guard")
+	}
+	if _, skipped, err := svc.AutoSync(ctx); err != nil || !skipped {
+		t.Fatalf("AutoSync debe omitirse mientras el push tiene el guard: skipped=%v err=%v", skipped, err)
 	}
 
 	close(client.release) // libera el primero

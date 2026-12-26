@@ -14,6 +14,7 @@ type memStore struct{}
 func newMemStore() *memStore { return &memStore{} }
 
 func (*memStore) Apply(context.Context, string, string, []Change) error { return nil }
+func (*memStore) ID() string                                            { return "test" }
 func (*memStore) Since(_ context.Context, _, _ string, cursor int64, _ int) (Page, error) {
 	return Page{Cursor: cursor}, nil
 }

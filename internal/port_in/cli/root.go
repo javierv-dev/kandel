@@ -84,11 +84,12 @@ type SyncUseCases interface {
 	Sync(ctx context.Context, opts service.SyncOptions) (service.SyncReport, error)
 	// Status reúne el estado local del sync y comprueba que el hub responda (`kandel sync status`).
 	Status(ctx context.Context) (service.SyncStatus, error)
-	// AutoPush/AutoPull son las variantes de los disparos automáticos (timer del daemon + hooks): se
+	// AutoPush/AutoPull/AutoSync son las variantes de los disparos automáticos (hooks y timer): se
 	// serializan entre sí y se omiten (skipped=true) si ya hay un auto-sync en curso. Viajan en App
-	// porque el daemon HTTP las cablea (endpoints /sync/push y /sync/pull + barrido periódico).
+	// porque el daemon las cablea (endpoints /sync/push y /sync/pull; AutoSync, el barrido periódico).
 	AutoPush(ctx context.Context) (service.PushResult, bool, error)
 	AutoPull(ctx context.Context) (service.PullResult, bool, error)
+	AutoSync(ctx context.Context) (service.SyncReport, bool, error)
 	ListConflicts(ctx context.Context) ([]domain.SyncConflict, error)
 	ResolveConflict(ctx context.Context, syncID string, takeRemote bool) error
 }
@@ -178,9 +179,16 @@ type App struct {
 	Update ports.ReleaseChecker
 
 	// OpenHub abre el almacén del hub de sincronización bajo demanda (solo lo usa `serve
-	// --sync-hub`). Devuelve el store, una función para cerrarlo y un error. Es una fábrica para no
-	// abrir la base del hub en cada invocación de la CLI. nil si el hub no está cableado.
+	// --sync-hub` en modo backup; el modo relay no lo llama). Devuelve el store, una función para
+	// cerrarlo y un error. Es una fábrica para no abrir la base del hub en cada invocación de la CLI.
+	// nil si el hub no está cableado.
 	OpenHub func(ctx context.Context) (hub.Store, func() error, error)
+
+	// HubBackup copia la base del hub en dest, que no debe existir, aunque el hub esté en marcha.
+	// HubRestore instala en su lugar la copia src, con el hub detenido, y devuelve dónde quedó la base
+	// anterior ("" si no había). nil si el hub no está cableado.
+	HubBackup  func(ctx context.Context, dest string) error
+	HubRestore func(ctx context.Context, src string) (previous string, err error)
 }
 
 // Command es un subcomando de la CLI. Name es la palabra que lo invoca; Synopsis es la línea

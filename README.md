@@ -115,9 +115,14 @@ kandel stop       # parar el daemon local (necesario antes de actualizar el bina
 
 ## Sincronizar varias máquinas
 
-El hub opcional recibe y guarda las memorias sincronizadas y resuelve conflictos por
-*last-write-wins*. HTTPS protege los datos en tránsito; no cifra las memorias de extremo a extremo.
-Cabe en una VM del *Always Free* de Google Cloud.
+El hub opcional pasa las memorias entre tus máquinas y tiene dos modos:
+
+- **`relay` (puente):** corre en una de tus PC y no guarda nada en disco.
+- **`backup` (respaldo, por defecto):** corre en un servidor, guarda las memorias y hace copias diarias.
+  Cabe en una VM del *Always Free* de Google Cloud.
+
+Gana la versión más reciente de cada memoria. HTTPS protege los datos en tránsito; no cifra las memorias
+de extremo a extremo.
 
 El acceso se controla con un `sync_token` de alta entropía (`kandel config gen-token`) que es a la vez
 tu namespace y tu secreto. **Solo por HTTPS.** Guía paso a paso: [docs/deploy-hub.md](docs/deploy-hub.md).

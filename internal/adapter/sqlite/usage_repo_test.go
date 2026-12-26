@@ -124,7 +124,7 @@ func TestUsageTopInjectedIgnoraBorradas(t *testing.T) {
 	repo.RecordInjected(ctx, []int64{viva}, baseTime)
 	repo.RecordInjected(ctx, []int64{borrada, borrada}, baseTime)
 
-	if err := NewMemoryRepo(db).SoftDelete(ctx, borrada); err != nil {
+	if err := NewMemoryRepo(db).SoftDelete(ctx, borrada, baseTime); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
 

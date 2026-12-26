@@ -10,7 +10,9 @@ package hub
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +64,9 @@ type Page struct {
 // server_seq por (ns, token). Las implementaciones deben serializar las escrituras por (ns, token)
 // para que el bump de server_seq sea consistente.
 type Store interface {
+	// ID identifica este almacén. Se conserva mientras se conserve su historial y es distinto en
+	// cualquier otra base: así el cliente sabe si su cursor pertenece a este hub.
+	ID() string
 	// Apply aplica un lote de filas con LWW por UpdatedAt: cada fila reemplaza a la guardada solo si
 	// es estrictamente más nueva, y en ese caso bumpea server_seq. Filas más viejas o iguales se
 	// ignoran.
@@ -71,6 +76,13 @@ type Store interface {
 	Since(ctx context.Context, ns, token string, cursor int64, limit int) (Page, error)
 }
 
+// NewID genera un hub_id: 128 bits aleatorios en hexadecimal. Lo usan los dos almacenes.
+func NewID() string {
+	raw := make([]byte, 16)
+	_, _ = rand.Read(raw) // desde Go 1.24 no devuelve error: si no hay aleatoriedad, aborta el proceso
+	return hex.EncodeToString(raw)
+}
+
 // handlerOptions recoge los ajustes opcionales del Handler. El paquete hub NO lee config a propósito
 // (es un store genérico sin lógica de dominio); los ajustes los inyecta el servidor (serveHub).
 type handlerOptions struct {
@@ -78,6 +90,7 @@ type handlerOptions struct {
 	rateBurst     int
 	maxBodyBytes  int64
 	logf          func(format string, args ...any)
+	mode          string
 }
 
 // Option configura el Handler.
@@ -103,6 +116,12 @@ func WithLogger(logf func(format string, args ...any)) Option {
 	return func(o *handlerOptions) { o.logf = logf }
 }
 
+// WithMode hace que /healthz informe el modo del hub. Va sin autenticación, así que debe ser solo el
+// nombre del modo. Vacío no informa nada.
+func WithMode(mode string) Option {
+	return func(o *handlerOptions) { o.mode = mode }
+}
+
 // Handler construye el enrutador del hub. Rutas namespaced con token en la ruta y como Bearer, más un
 // GET /healthz sin autenticación para comprobaciones de vida (proxy, systemd, `kandel sync status`).
 // Con WithRateLimit, envuelve el enrutador en un limitador por IP (defensa en profundidad contra fuerza
@@ -119,7 +138,7 @@ func Handler(store Store, opts ...Option) http.Handler {
 		o.logf = log.Printf
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", handleHealth)
+	mux.HandleFunc("GET /healthz", handleHealth(o.mode))
 	mux.HandleFunc("POST /{ns}/{token}/changes", handleApply(store, o))
 	mux.HandleFunc("GET /{ns}/{token}/changes", handleSince(store, o))
 
@@ -155,11 +174,20 @@ type sinceResponse struct {
 	// igual página a página entre syncs).
 	More  bool `json:"more,omitempty"`
 	Reset bool `json:"reset,omitempty"`
+	// HubID es el identificador del almacén que sirvió la página.
+	HubID string `json:"hub_id,omitempty"`
 }
 
-// handleHealth responde 200 sin tocar el store ni pedir token: solo confirma que el proceso está vivo.
-func handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+// handleHealth responde 200 sin tocar el store ni pedir token: solo confirma que el proceso está vivo
+// y, si se conoce, en qué modo corre.
+func handleHealth(mode string) http.HandlerFunc {
+	body := map[string]string{"status": "ok"}
+	if mode != "" {
+		body["mode"] = mode
+	}
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, body)
+	}
 }
 
 // handleApply recibe un lote de filas (POST .../changes) y las aplica con LWW.
@@ -199,7 +227,7 @@ func handleApply(store Store, o handlerOptions) http.HandlerFunc {
 			internalError(w, o, "apply", err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "received": len(changes)})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "received": len(changes), "hub_id": store.ID()})
 	}
 }
 
@@ -222,7 +250,8 @@ func validateChange(wc wireChange) error {
 	return nil
 }
 
-// handleSince sirve una página de filas con server_seq > cursor (GET .../changes?since=&limit=).
+// handleSince sirve una página de filas con server_seq > cursor (GET .../changes?since=&limit=&hub_id=).
+// Si el cliente dice conocer otro hub_id, su cursor no es de este almacén: se sirve desde 0 con reset.
 func handleSince(store Store, o handlerOptions) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ns, token, ok := route(w, r)
@@ -248,6 +277,12 @@ func handleSince(store Store, o handlerOptions) http.HandlerFunc {
 			}
 			limit = min(n, MaxPageLimit)
 		}
+		// Sin hub_id (cliente antiguo) solo queda la detección por cursor que hace el Store.
+		known := q.Get("hub_id")
+		foreign := known != "" && known != store.ID()
+		if foreign {
+			cursor = 0
+		}
 		page, err := store.Since(r.Context(), ns, token, cursor, limit)
 		if err != nil {
 			internalError(w, o, "since", err)
@@ -257,7 +292,8 @@ func handleSince(store Store, o handlerOptions) http.HandlerFunc {
 			Changes: make([]wireChange, len(page.Changes)),
 			Cursor:  page.Cursor,
 			More:    page.More,
-			Reset:   page.Reset,
+			Reset:   page.Reset || foreign,
+			HubID:   store.ID(),
 		}
 		for i, ch := range page.Changes {
 			resp.Changes[i] = wireChange{

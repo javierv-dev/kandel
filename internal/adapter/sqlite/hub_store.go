@@ -16,13 +16,17 @@ import (
 // el hub no interpreta el dominio. updated_at se guarda como nanosegundos Unix para comparar LWW sin
 // depender del formato de texto.
 type HubStore struct {
-	db   *sql.DB
-	keys keyedMutex // serializa escrituras por (ns, token) para que el bump de server_seq sea consistente
+	db *sql.DB
+	// guard es una conexión retenida mientras viva el almacén: así hub.db sigue en uso aunque el
+	// pool se quede sin conexiones, y de eso depende que RestoreHub detecte el hub activo.
+	guard *sql.Conn
+	id    string     // hub_id persistido en hub_meta
+	keys  keyedMutex // serializa escrituras por (ns, token) para que el bump de server_seq sea consistente
 }
 
 var _ hub.Store = (*HubStore)(nil)
 
-// hubSchema crea la tabla de filas del hub. Genérica: no conoce qué es una memoria ni una skill.
+// hubSchema crea las tablas del hub. Genéricas: no conocen qué es una memoria ni una skill.
 const hubSchema = `
 CREATE TABLE IF NOT EXISTS hub_changes (
     ns          TEXT    NOT NULL,
@@ -37,6 +41,10 @@ CREATE TABLE IF NOT EXISTS hub_changes (
     PRIMARY KEY (ns, token, key)
 );
 CREATE INDEX IF NOT EXISTS idx_hub_changes_seq ON hub_changes (ns, token, server_seq);
+CREATE TABLE IF NOT EXISTS hub_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 `
 
 // OpenHubStore abre (o crea) la base de datos del hub en la ruta dada, aplica los PRAGMA y crea el
@@ -57,11 +65,60 @@ func OpenHubStore(ctx context.Context, path string) (*HubStore, error) {
 		sqldb.Close()
 		return nil, fmt.Errorf("hubstore: crear esquema: %w", err)
 	}
-	return &HubStore{db: sqldb}, nil
+	id, err := loadHubID(ctx, sqldb)
+	if err != nil {
+		sqldb.Close()
+		return nil, err
+	}
+	s := &HubStore{db: sqldb, id: id}
+	// En ":memory:" cada conexión es una base distinta: no hay archivo que proteger.
+	if path != ":memory:" {
+		if s.guard, err = holdConn(ctx, sqldb); err != nil {
+			sqldb.Close()
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
-// Close cierra la conexión subyacente.
-func (s *HubStore) Close() error { return s.db.Close() }
+// holdConn aparta una conexión y le hace leer: es la primera lectura la que la engancha al WAL.
+func holdConn(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("hubstore: retener conexión: %w", err)
+	}
+	var n int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM hub_meta`).Scan(&n); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("hubstore: retener conexión: %w", err)
+	}
+	return conn, nil
+}
+
+// loadHubID devuelve el identificador de la base y lo crea la primera vez (también en un hub.db
+// anterior a hub_meta). Inserta y luego lee para que dos aperturas simultáneas obtengan el mismo.
+func loadHubID(ctx context.Context, db *sql.DB) (string, error) {
+	if _, err := db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO hub_meta (key, value) VALUES ('hub_id', ?)`, hub.NewID()); err != nil {
+		return "", fmt.Errorf("hubstore: guardar hub_id: %w", err)
+	}
+	var id string
+	if err := db.QueryRowContext(ctx, `SELECT value FROM hub_meta WHERE key = 'hub_id'`).Scan(&id); err != nil {
+		return "", fmt.Errorf("hubstore: leer hub_id: %w", err)
+	}
+	return id, nil
+}
+
+// ID devuelve el hub_id de la base.
+func (s *HubStore) ID() string { return s.id }
+
+// Close cierra las conexiones.
+func (s *HubStore) Close() error {
+	if s.guard != nil {
+		_ = s.guard.Close() // si ya se cerró, no hay nada que liberar
+	}
+	return s.db.Close()
+}
 
 // Apply aplica el lote con LWW por updated_at. Toma el lock de (ns, token) para leer el server_seq
 // máximo una vez y asignar seqs crecientes a las filas efectivamente escritas, dentro de una
