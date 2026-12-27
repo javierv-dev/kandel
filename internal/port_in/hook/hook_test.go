@@ -501,6 +501,39 @@ func TestUserPromptSubmitExcluyeLaSesionEnCurso(t *testing.T) {
 	}
 }
 
+// Los avisos de tareas en segundo plano llegan por el mismo hook, pero no son del usuario.
+func TestUserPromptSubmitIgnoraLosAvisosDeTareas(t *testing.T) {
+	const aviso = "<task-notification>\n<summary>cargo fmt --check</summary>\n</task-notification>"
+	casos := []struct {
+		nombre, prompt string
+		esperadas      int
+	}{
+		{"solo el aviso", "\n" + aviso + "\n", 0},
+		{"aviso con texto del usuario", aviso + "\n¿qué significa esto?", 1},
+		{"mensaje que lo menciona", "¿qué es <task-notification>?", 1},
+	}
+	for i, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			d := newStubDaemon(t)
+			isolateTempDir(t)
+			r, out := newTestRunner(t, "user-prompt-submit", d)
+			sid := fmt.Sprintf("sx-aviso-%d", i)
+			if err := r.userPromptSubmit(payload{SessionID: sid, CWD: t.TempDir(), Prompt: c.prompt}); err != nil {
+				t.Fatalf("userPromptSubmit: %v", err)
+			}
+			if n := d.count(http.MethodPost, "/prompts"); n != c.esperadas {
+				t.Errorf("POST /prompts = %d, se esperaba %d", n, c.esperadas)
+			}
+			if n := d.count(http.MethodGet, "/relevant"); n != c.esperadas {
+				t.Errorf("GET /relevant = %d, se esperaba %d", n, c.esperadas)
+			}
+			if !json.Valid([]byte(out.String())) {
+				t.Errorf("la salida debe ser JSON válido: %q", out.String())
+			}
+		})
+	}
+}
+
 // La excepción: tras una compactación la conversación previa ya no está, así que lo guardado en la
 // misma sesión vuelve a ser recuperable. Si el filtro siguiera activo, el agente perdería justo el
 // contexto que la compactación acaba de borrar.
