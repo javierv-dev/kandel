@@ -214,7 +214,13 @@ func (r *runner) userPromptSubmit(p payload) error {
 		r.ensureSession(p, project)
 	}
 
-	if p.Prompt != "" && p.SessionID != "" {
+	// Claude Code pasa por este mismo hook los avisos de sus tareas en segundo plano. No los escribió
+	// el usuario: ni se guardan como prompt ni se busca memoria con ellos (traen comandos y salidas
+	// que coinciden con memorias ajenas a la conversación).
+	if isTaskNotification(p.Prompt) {
+		r.klog("aviso de tarea en segundo plano: no se persiste ni se busca memoria")
+		p.Prompt = ""
+	} else if p.Prompt != "" && p.SessionID != "" {
 		code, err := r.client.savePrompt(r.ctx, p.SessionID, p.Prompt)
 		r.klogResultado("POST /prompts session_id="+p.SessionID, code, err)
 	} else {
@@ -266,6 +272,13 @@ func (r *runner) userPromptSubmit(p payload) error {
 	raw, _ := json.Marshal(out)
 	fmt.Fprintln(r.out, string(raw))
 	return nil
+}
+
+// isTaskNotification indica si el prompt es solo un aviso automático de Claude Code. Si el usuario
+// escribió algo antes o después del aviso, es un mensaje suyo.
+func isTaskNotification(prompt string) bool {
+	s := strings.TrimSpace(prompt)
+	return strings.HasPrefix(s, "<task-notification>") && strings.HasSuffix(s, "</task-notification>")
 }
 
 // sessionStop maneja el hook Stop: marca la sesión como cerrada vía la API.
