@@ -273,6 +273,30 @@ ALTER TABLE sync_cursor ADD COLUMN hub_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE sync_cursor ADD COLUMN published_hub_id TEXT NOT NULL DEFAULT '';
 `
 
+// schemaV12 añade la revisión de memorias contra el repositorio: el último veredicto de cada una y, por
+// proyecto, cuántas sospechosas hay y cuándo se revisó. Local, como memory_usage: depende de la copia
+// del repositorio que tenga cada máquina.
+const schemaV12 = `
+CREATE TABLE IF NOT EXISTS memory_reviews (
+	memory_id     INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+	fingerprint   TEXT NOT NULL,
+	signals       TEXT NOT NULL,
+	verdict       TEXT NOT NULL,
+	evidence      TEXT NOT NULL,
+	reason        TEXT NOT NULL,
+	proposed_text TEXT NOT NULL,
+	done          INTEGER NOT NULL,
+	reviewed_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_runs (
+	project     TEXT PRIMARY KEY,
+	suspects    INTEGER NOT NULL DEFAULT 0,
+	scanned_at  TEXT,
+	started_at  TEXT,
+	finished_at TEXT
+);
+`
+
 // migration es un paso de evolución del esquema, identificado por un número de versión
 // estrictamente creciente. PRAGMA user_version registra hasta qué versión se ha migrado la base,
 // de modo que cada migración corre una sola vez a lo largo de la vida de la instalación.
@@ -302,6 +326,7 @@ var migrations = []migration{
 	{version: 9, sql: schemaV9},
 	{version: 10, sql: schemaV10},
 	{version: 11, sql: schemaV11},
+	{version: 12, sql: schemaV12},
 }
 
 // migrate aplica, en orden, las migraciones con versión mayor que la registrada en la base

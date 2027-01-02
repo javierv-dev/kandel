@@ -30,6 +30,7 @@ Tools adicionales (diferidas — cárgalas con ToolSearch solo cuando las necesi
 - `mem_pending`, `mem_current_project`
 - `mem_doctor`, `mem_compare`, `mem_judge`
 - `mem_delete`, `mem_restore`
+- `mem_review` — cuando el usuario diga «revisar memorias»: `action=start` con `force=true`, y sigue los pasos que devuelve
 
 > ⚠️ `mem_delete` borra una memoria (borrado LÓGICO — reversible con `mem_restore`). Úsala
 > SOLO cuando estés seguro: una memoria errónea o duplicada, o una que el usuario pidió olvidar.

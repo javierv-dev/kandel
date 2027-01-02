@@ -72,6 +72,13 @@ type SyncPort interface {
 	AutoPull(ctx context.Context) (service.PullResult, bool, error)
 }
 
+// ReviewPort cubre el aviso de revisión de memorias: Status lo lee el hook al iniciar la sesión y
+// Refresh prepara el del próximo inicio. Opcional.
+type ReviewPort interface {
+	Status(ctx context.Context, project string) (service.ReviewStatus, error)
+	Refresh(ctx context.Context, project, dir string) error
+}
+
 // Services agrupa los casos de uso que necesita la API. El wiring concreto vive en
 // cmd/kandel/main.go; aquí solo se ven las interfaces.
 type Services struct {
@@ -84,6 +91,7 @@ type Services struct {
 	Embedding EmbeddingPort
 	Sync      SyncPort
 	Usage     UsagePort
+	Review    ReviewPort
 
 	// RelevanceThreshold y RelevanceLimit fijan la línea base de la inyección de memoria por
 	// relevancia (endpoint /relevant). Un valor no positivo usa el default del handler. El parámetro
@@ -133,6 +141,10 @@ func NewHandler(svc Services) http.Handler {
 	// el SessionStart en /sync/pull. El daemon los corre de fondo sin bloquear la terminal.
 	mux.HandleFunc("POST /sync/push", handleSyncPush(svc))
 	mux.HandleFunc("POST /sync/pull", handleSyncPull(svc))
+
+	// Revisión de memorias contra el repositorio. La búsqueda consulta Git: es asíncrona (202).
+	mux.HandleFunc("GET /review/status", handleReviewStatus(svc))
+	mux.HandleFunc("POST /review/refresh", handleReviewRefresh(svc))
 
 	// Apagado ordenado (lo pide `kandel stop`). Solo se registra si el daemon cableó el disparador,
 	// así el endpoint no existe en los tests ni en usos sin daemon.

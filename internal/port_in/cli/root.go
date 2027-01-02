@@ -143,6 +143,13 @@ type UsageUseCases interface {
 // ReviewUseCases busca memorias que el repositorio pudo haber dejado atrás (`kandel review`).
 type ReviewUseCases interface {
 	Scan(ctx context.Context, project, dir string) ([]service.ReviewCandidate, int, error)
+	// El resto viaja en App para cablear el daemon (Refresh, Status) y el servidor MCP.
+	Refresh(ctx context.Context, project, dir string) error
+	Status(ctx context.Context, project string) (service.ReviewStatus, error)
+	Start(ctx context.Context, project, dir string, force bool) (service.ReviewBatch, error)
+	Record(ctx context.Context, project, dir string, results []service.ReviewResult) error
+	Awaiting(ctx context.Context, project string) ([]service.AwaitingReview, error)
+	Resolve(ctx context.Context, ids []int64) error
 }
 
 // App agrupa los casos de uso ya construidos y los flujos de salida. El wiring real (qué

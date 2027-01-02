@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/javierv-dev/kandel/internal/config"
@@ -233,5 +234,35 @@ func TestInstalledVersionMarker(t *testing.T) {
 	}
 	if _, present, _ := InstalledVersion("claude-code", home); present {
 		t.Fatalf("tras desinstalar no debe quedar marca de versión")
+	}
+}
+
+func TestClaudeCodeReviewerAgent(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".claude", "agents")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "propio.md")
+	if err := os.WriteFile(other, []byte("del usuario"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // reinstalar no debe duplicar
+		if err := Install("claude-code", home, "v1", &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "kandel-revisor.md"))
+	if err != nil || !strings.Contains(string(got), "tools: Read, Grep, Glob, mcp__kandel__mem_get\n") {
+		t.Errorf("el subagente debe quedar instalado y solo con herramientas de lectura (err=%v)", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Errorf("agentes = %d, se esperaban 2", len(entries))
+	}
+	if err := Uninstall("claude-code", home, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "propio.md" {
+		t.Errorf("desinstalar debe borrar solo el subagente de kandel: %v", entries)
 	}
 }

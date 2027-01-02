@@ -93,6 +93,7 @@ El agente dispone de:
 | `mem_thread`, `mem_link` | Encadenar y recorrer hilos de la bitácora |
 | `mem_delete`, `mem_restore` | Borrado **lógico** y reversible: nada se pierde de verdad |
 | `mem_compare`, `mem_judge`, `mem_pending` | Detectar contradicciones, arbitrarlas y listar pendientes |
+| `mem_review` | Comprobar si las memorias siguen siendo ciertas frente al repositorio |
 | `mem_doctor`, `mem_sync`, `mem_current_project` | Diagnóstico, sincronización y proyecto activo |
 
 ---
@@ -103,6 +104,7 @@ El agente dispone de:
 kandel status     # daemon, puerto, rutas de base de datos y logs
 kandel doctor     # diagnóstico: Ollama, esquema, assets desalineados
 kandel tui        # explorar la memoria desde la terminal
+kandel review     # memorias que pueden estar desactualizadas frente al repositorio
 kandel seed       # poblar la memoria de un repo existente
 kandel sync       # sincronizar con tu hub (push + pull)
 kandel config     # leer y escribir ~/.kandel/config
@@ -110,6 +112,24 @@ kandel stop       # parar el daemon local (necesario antes de actualizar el bina
 ```
 
 `kandel help` lista todos; `kandel <comando> --help`, las opciones de cada uno.
+
+---
+
+## Revisar memorias desactualizadas
+
+Una memoria puede dejar de ser cierta cuando el repositorio cambia. `kandel review` lista, sin IA, las
+decisiones y preferencias que citan un archivo borrado, una rama que ya no existe o un trabajo a medias.
+
+Para comprobarlas, pide a tu agente «revisar memorias». Un subagente de solo lectura las compara con el
+repositorio y propone qué corregir o archivar. **Nada cambia sin tu aprobación.**
+
+Claude Code puede pedir esa revisión por su cuenta al iniciar sesión, como máximo una vez al día por
+repositorio. Consume cuota de tu agente, así que viene apagado:
+
+```bash
+kandel config set review_enabled true
+kandel stop       # el daemon toma el cambio al volver a arrancar
+```
 
 ---
 

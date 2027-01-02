@@ -46,6 +46,7 @@ func (mcpCmd) Run(_ context.Context, args []string, app *App) error {
 		Thread:    app.Thread,
 		Handoff:   app.Handoff,
 		Sessions:  app.SessionLookup,
+		Review:    app.Review,
 	}
 	srv := mcpadapter.NewServer(svc, mcpadapter.ResolveTools(*tools))
 	// ServeStdio bloquea leyendo stdin hasta que el cliente cierra la conexión.

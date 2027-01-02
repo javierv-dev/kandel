@@ -49,6 +49,12 @@ func WithNormativeThreshold(n int) ContextOption {
 	}
 }
 
+// WithoutNormativeWarning quita el aviso de "demasiadas normativas": con la revisión de memorias activa
+// se avisa de las que están mal, no de cuántas hay.
+func WithoutNormativeWarning() ContextOption {
+	return func(c *ContextService) { c.threshold = 0 }
+}
+
 // WithJournalOpen fija cuántos hilos de bitácora abiertos lista el arranque. Un valor no positivo se
 // ignora (se conserva el default).
 func WithJournalOpen(n int) ContextOption {
