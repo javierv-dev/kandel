@@ -30,36 +30,26 @@ import (
 	"github.com/javierv-dev/kandel/internal/setup"
 )
 
-// installedAssetsProbe consulta la versión de los assets instalados de cualquier agente instalado
-// para el chequeo de desalineación (§21 Eje 3). Cumple diagnostic.InstalledAssetsProbe.
+// installedAssetsProbe consulta la versión de los assets de cada agente instalado para el chequeo de
+// desalineación (§21 Eje 3). Cumple diagnostic.InstalledAssetsProbe.
 type installedAssetsProbe struct{}
 
-func (installedAssetsProbe) InstalledVersion() (string, bool, error) {
+func (installedAssetsProbe) InstalledAssets() ([]diagnostic.AgentAssets, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
-	var (
-		firstPresent string
-		hasPresent   bool
-	)
+	var assets []diagnostic.AgentAssets
 	for _, name := range setup.Names() {
 		v, present, err := setup.InstalledVersion(name, home)
 		if err != nil {
-			return "", false, err
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		if present && v != thisVersion() {
-			return v, true, nil
-		}
-		if present && !hasPresent {
-			firstPresent = v
-			hasPresent = true
+		if present {
+			assets = append(assets, diagnostic.AgentAssets{Agent: name, Version: v})
 		}
 	}
-	if hasPresent {
-		return firstPresent, true, nil
-	}
-	return "", false, nil
+	return assets, nil
 }
 
 func thisVersion() string { return version }
