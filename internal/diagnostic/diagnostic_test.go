@@ -133,36 +133,56 @@ func TestPendingEmbeddingsAllHealthyWithTitle(t *testing.T) {
 
 // fakeAssets cumple InstalledAssetsProbe.
 type fakeAssets struct {
-	version string
-	present bool
-	err     error
+	assets []AgentAssets
+	err    error
 }
 
-func (f fakeAssets) InstalledVersion() (string, bool, error) {
-	return f.version, f.present, f.err
-}
+func (f fakeAssets) InstalledAssets() ([]AgentAssets, error) { return f.assets, f.err }
 
-func TestInstalledAssetsMismatchIsWarning(t *testing.T) {
-	f := InstalledAssetsCheck{Running: "v2.0.0", Probe: fakeAssets{version: "v1.0.0", present: true}}.Run(context.Background())
+func TestInstalledAssetsMismatchNamesOnlyOutdatedAgents(t *testing.T) {
+	f := InstalledAssetsCheck{Running: "v2.0.0", Probe: fakeAssets{assets: []AgentAssets{
+		{Agent: "antigravity", Version: "v1.0.0"},
+		{Agent: "claude-code", Version: "v2.0.0"},
+		{Agent: "opencode", Version: "v1.5.0"},
+	}}}.Run(context.Background())
 	if len(f) != 1 || f[0].Severity != SeverityWarning {
-		t.Fatalf("assets desalineados deben dar warning: %+v", f)
+		t.Fatalf("assets desalineados deben dar un warning: %+v", f)
 	}
-	if f[0].NextStep == "" {
-		t.Error("el warning de desalineación debe sugerir reinstalar")
+	for _, want := range []string{"antigravity (v1.0.0)", "opencode (v1.5.0)"} {
+		if !strings.Contains(f[0].Message, want) {
+			t.Errorf("el mensaje debe incluir %q: %q", want, f[0].Message)
+		}
+	}
+	for _, want := range []string{"kandel install antigravity", "kandel install opencode"} {
+		if !strings.Contains(f[0].NextStep, want) {
+			t.Errorf("el siguiente paso debe incluir %q: %q", want, f[0].NextStep)
+		}
+	}
+	if strings.Contains(f[0].Message+f[0].NextStep, "claude-code") {
+		t.Errorf("no debe nombrar un agente que está al día: %+v", f[0])
 	}
 }
 
 func TestInstalledAssetsMatchIsInfo(t *testing.T) {
-	f := InstalledAssetsCheck{Running: "v2.0.0", Probe: fakeAssets{version: "v2.0.0", present: true}}.Run(context.Background())
+	f := InstalledAssetsCheck{Running: "v2.0.0", Probe: fakeAssets{assets: []AgentAssets{
+		{Agent: "claude-code", Version: "v2.0.0"},
+	}}}.Run(context.Background())
 	if len(f) != 1 || f[0].Severity != SeverityInfo {
 		t.Fatalf("assets al día deben dar info: %+v", f)
 	}
 }
 
 func TestInstalledAssetsNotPresentIsInfo(t *testing.T) {
-	f := InstalledAssetsCheck{Running: "v2.0.0", Probe: fakeAssets{present: false}}.Run(context.Background())
+	f := InstalledAssetsCheck{Running: "v2.0.0", Probe: fakeAssets{}}.Run(context.Background())
 	if len(f) != 1 || f[0].Severity != SeverityInfo {
 		t.Fatalf("sin instalación previa debe dar info: %+v", f)
+	}
+}
+
+func TestInstalledAssetsProbeErrorIsWarning(t *testing.T) {
+	f := InstalledAssetsCheck{Running: "v2.0.0", Probe: fakeAssets{err: errors.New("sin permiso")}}.Run(context.Background())
+	if len(f) != 1 || f[0].Severity != SeverityWarning {
+		t.Fatalf("un error al leer la versión debe dar warning: %+v", f)
 	}
 }
 

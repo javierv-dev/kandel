@@ -63,10 +63,16 @@ func (c EmbedderCheck) nextStep() string {
 	}
 }
 
-// InstalledAssetsProbe reporta la versión de los assets del agente ya instalados (skill/hooks/MCP).
+// AgentAssets es la versión de los assets (skill/hooks/MCP) instalados en un agente.
+type AgentAssets struct {
+	Agent   string // nombre que acepta `kandel install`
+	Version string
+}
+
+// InstalledAssetsProbe reporta los assets de cada agente que tiene kandel instalado (vacío = ninguno).
 // Lo cumple un adaptador sobre internal/setup; se inyecta para no acoplar diagnostic al instalador.
 type InstalledAssetsProbe interface {
-	InstalledVersion() (version string, present bool, err error)
+	InstalledAssets() ([]AgentAssets, error)
 }
 
 // InstalledAssetsCheck compara la versión de los assets instalados con la del binario en ejecución
@@ -85,7 +91,7 @@ func (c InstalledAssetsCheck) Run(_ context.Context) []Finding {
 	if c.Probe == nil {
 		return nil
 	}
-	installed, present, err := c.Probe.InstalledVersion()
+	installed, err := c.Probe.InstalledAssets()
 	if err != nil {
 		return []Finding{{
 			Check:    c.Name(),
@@ -93,25 +99,33 @@ func (c InstalledAssetsCheck) Run(_ context.Context) []Finding {
 			Message:  "no se pudo leer la versión de los assets instalados: " + err.Error(),
 		}}
 	}
-	if !present {
+	if len(installed) == 0 {
 		return []Finding{{
 			Check:    c.Name(),
 			Severity: SeverityInfo,
 			Message:  "no se detectó una instalación de agente por kandel",
 		}}
 	}
-	if installed != c.Running {
+	// Se nombra cada agente desalineado: reinstalar otro no quita el aviso.
+	var outdated, commands []string
+	for _, a := range installed {
+		if a.Version != c.Running {
+			outdated = append(outdated, fmt.Sprintf("%s (%s)", a.Agent, a.Version))
+			commands = append(commands, "kandel install "+a.Agent)
+		}
+	}
+	if len(outdated) > 0 {
 		return []Finding{{
 			Check:    c.Name(),
 			Severity: SeverityWarning,
-			Message:  fmt.Sprintf("los assets instalados (%s) no coinciden con el binario (%s)", installed, c.Running),
-			NextStep: "reinstala para alinear skill/hooks/MCP con el binario: kandel install claude-code",
+			Message:  fmt.Sprintf("assets que no coinciden con el binario (%s): %s", c.Running, strings.Join(outdated, ", ")),
+			NextStep: "reinstala para alinear skill/hooks/MCP con el binario: " + strings.Join(commands, "; "),
 		}}
 	}
 	return []Finding{{
 		Check:    c.Name(),
 		Severity: SeverityInfo,
-		Message:  fmt.Sprintf("los assets instalados están al día (%s)", installed),
+		Message:  fmt.Sprintf("los assets instalados están al día (%s)", c.Running),
 	}}
 }
 
