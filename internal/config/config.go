@@ -154,6 +154,17 @@ var (
 	// NormativeThreshold es el umbral del aviso "demasiadas normativas"; vacío = default del servicio.
 	NormativeThreshold = Key{File: "normative_threshold", Env: "KANDEL_NORMATIVE_THRESHOLD", Default: "",
 		Doc: "umbral del aviso 'demasiadas normativas'; vacío = default del servicio (50)"}
+	// ReviewEnabled activa el aviso de inicio de sesión que pide revisar memorias contra el repositorio.
+	// Apagado por defecto: lanza un subagente, que consume cuota del usuario. `kandel review` y la tool
+	// mem_review funcionan igual.
+	ReviewEnabled = Key{File: "review_enabled", Env: "KANDEL_REVIEW_ENABLED", Default: "",
+		Doc: "pide al iniciar sesión revisar memorias desactualizadas con un subagente (solo Claude Code); vacío = desactivado"}
+	// ReviewMax acota cuántas memorias entran en una revisión; vacío = default del servicio.
+	ReviewMax = Key{File: "review_max", Env: "KANDEL_REVIEW_MAX", Default: "",
+		Doc: "memorias por revisión; vacío = default del servicio (10)"}
+	// ReviewInterval es la espera mínima entre revisiones automáticas de un proyecto; vacío = default.
+	ReviewInterval = Key{File: "review_interval", Env: "KANDEL_REVIEW_INTERVAL", Default: "",
+		Doc: "espera entre revisiones automáticas de un proyecto (p. ej. 12h); vacío = default del servicio (24h)"}
 	// RelevanceThreshold es el umbral de similitud de la inyección de memoria por relevancia (hook
 	// UserPromptSubmit); vacío = default del servicio. Sube para inyectar menos (solo lo muy afín),
 	// baja para inyectar más (arriesga ruido).
@@ -195,7 +206,7 @@ var (
 // Keys es el registro completo, en orden de aparición en el archivo generado.
 var Keys = []Key{
 	AgentCLI, JudgeModel, SeedModel, EmbedProvider, OllamaHost, EmbedBaseURL, EmbedAPIKey, EmbedModel, EmbedDimensions, EmbedNumCtx, EmbedKeepAlive, Port, SyncURL, SyncToken, SyncHubAddr, SyncHubRate, SyncHubTLSCert, SyncHubTLSKey, SyncHubMode, SyncHubBackupDir, SyncHubBackupInterval, SyncHubBackupKeep, SyncAuto, SyncInterval, LogDir,
-	ConflictCutoff, ConflictTopK, ConflictFactualCutoff, ConflictTitleCutoff, ConflictMaxAttempts, NormativeThreshold, RelevanceThreshold, RelevanceLimit, ContextJournalOpen, BackfillInterval, UpdateCheck, MaintenanceInterval, InstalledAgents, ProjectMismatchWarn,
+	ConflictCutoff, ConflictTopK, ConflictFactualCutoff, ConflictTitleCutoff, ConflictMaxAttempts, NormativeThreshold, ReviewEnabled, ReviewMax, ReviewInterval, RelevanceThreshold, RelevanceLimit, ContextJournalOpen, BackfillInterval, UpdateCheck, MaintenanceInterval, InstalledAgents, ProjectMismatchWarn,
 }
 
 // configFileName es el nombre del archivo dentro del directorio de datos.
@@ -401,6 +412,9 @@ func validateSecureURL(what, key, raw string) error {
 func AutoSyncEnabled() bool {
 	return truthy(Resolve(SyncAuto)) && SyncConfigured()
 }
+
+// ReviewAutoEnabled indica si el inicio de sesión debe pedir la revisión de memorias.
+func ReviewAutoEnabled() bool { return truthy(Resolve(ReviewEnabled)) }
 
 // ProjectMismatchHidden indica si el aviso de discrepancia de nombre de proyecto (entre el nombre del
 // remoto git y el nombre de la carpeta raíz) fue ocultado por el usuario, ya sea globalmente ("off",

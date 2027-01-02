@@ -70,6 +70,7 @@ type Services struct {
 	Conflict  ConflictPort
 	Sync      SyncPort
 	Thread    ThreadPort
+	Review    ReviewPort
 	Handoff   *service.HandoffService
 	Sessions  interface {
 		Get(context.Context, string) (*domain.Session, error)
@@ -116,4 +117,5 @@ func registerTools(srv *server.MCPServer, svc Services, allowlist map[string]boo
 	registerSyncTools(srv, svc, allowlist)
 	registerThreadTools(srv, svc, allowlist)
 	registerHandoffTools(srv, svc, allowlist)
+	registerReviewTools(srv, svc, allowlist)
 }

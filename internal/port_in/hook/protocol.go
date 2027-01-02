@@ -19,7 +19,7 @@ que la memoria sea relevante en la sesión:
   ToolSearch select:mcp__kandel__mem_save,mcp__kandel__mem_search,mcp__kandel__mem_context,mcp__kandel__mem_get,mcp__kandel__mem_save_prompt
 
 Las demás (mem_update, mem_link, mem_thread, mem_pending, mem_compare, mem_judge, mem_delete,
-mem_restore) cárgalas cuando las necesites. Cada tool explica en su descripción cuándo y cómo usarla.
+mem_restore, mem_review) cárgalas cuando las necesites. Cada tool explica en su descripción cuándo y cómo usarla.
 
 ### Guarda en el momento en que ocurre, no al final
 Después de CADA tarea pregúntate: "¿se acaba de tomar una decisión, confirmar una recomendación,

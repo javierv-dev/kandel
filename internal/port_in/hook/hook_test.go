@@ -38,6 +38,7 @@ type stubDaemon struct {
 	mu          sync.Mutex
 	requests    []capturedRequest
 	relevantIDs []int64 // ids que /relevant devuelve como inyectados
+	review      reviewStatus
 }
 
 func newStubDaemon(t *testing.T) *stubDaemon {
@@ -64,6 +65,10 @@ func newStubDaemon(t *testing.T) *stubDaemon {
 	mux.HandleFunc("POST /sessions/{id}/end", record)
 	mux.HandleFunc("POST /prompts", record)
 	mux.HandleFunc("POST /projects/migrate", record)
+	mux.HandleFunc("POST /review/refresh", record)
+	mux.HandleFunc("GET /review/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(d.review)
+	})
 	// /relevant registra la petición (para poder afirmar sobre exclude_session) y devuelve lo que el
 	// test haya preparado en relevantIDs; sin nada preparado, no inyecta.
 	mux.HandleFunc("GET /relevant", func(w http.ResponseWriter, r *http.Request) {
@@ -908,5 +913,47 @@ func TestSystemAlertsBannerOnJudgeFailure(t *testing.T) {
 	// Pero si cambia a otro agente o modelo, ya no está pausado.
 	if pausedPi, _ := config.IsJudgePaused(dataDir, "pi", "gemini-3-8-flash"); pausedPi {
 		t.Fatal("un agente/modelo distinto no debe estar pausado")
+	}
+}
+
+func TestSessionStartReviewBanner(t *testing.T) {
+	tests := []struct {
+		name      string
+		enabled   string
+		review    reviewStatus
+		want      []string
+		dontWant  []string
+		refreshes int
+	}{
+		{"apagada", "", reviewStatus{Suspects: 3, Due: true}, nil, []string{"Revisión de memorias"}, 0},
+		{"sin novedades", "true", reviewStatus{}, nil, []string{"Revisión de memorias"}, 1},
+		{"aún no toca", "true", reviewStatus{Suspects: 3}, nil, []string{"Revisión de memorias"}, 1},
+		{"sospechosas", "true", reviewStatus{Suspects: 3, Due: true}, []string{"3 memoria(s)", "action=start"}, []string{"action=list"}, 1},
+		{"propuestas pendientes", "true", reviewStatus{Awaiting: 2}, []string{"2 propuesta(s)", "action=list"}, []string{"action=start"}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("KANDEL_REVIEW_ENABLED", tt.enabled)
+			t.Setenv("KANDEL_DATA_DIR", t.TempDir())
+			d := newStubDaemon(t)
+			d.review = tt.review
+			r, out := newTestRunner(t, "session-start", d)
+			if err := r.sessionStart(payload{SessionID: "s", CWD: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range tt.want {
+				if !strings.Contains(out.String(), s) {
+					t.Errorf("falta %q en la salida", s)
+				}
+			}
+			for _, s := range tt.dontWant {
+				if strings.Contains(out.String(), s) {
+					t.Errorf("sobra %q en la salida", s)
+				}
+			}
+			if n := d.count("POST", "/review/refresh"); n != tt.refreshes {
+				t.Errorf("búsquedas lanzadas = %d, se esperaba %d", n, tt.refreshes)
+			}
+		})
 	}
 }

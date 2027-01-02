@@ -131,6 +131,28 @@ type UsageRepo interface {
 	Rebase(ctx context.Context, ids []int64, at time.Time) error
 }
 
+// ReviewRepo persiste las revisiones de memorias contra el repositorio. Local: no entra en el sync.
+type ReviewRepo interface {
+	// All devuelve la última revisión de cada memoria, por id.
+	All(ctx context.Context) (map[int64]domain.MemoryReview, error)
+	// Save guarda la revisión de una memoria y reemplaza la anterior.
+	Save(ctx context.Context, r domain.MemoryReview) error
+	// Run devuelve el estado de un proyecto; el cero si nunca se buscó ni se revisó.
+	Run(ctx context.Context, project string) (domain.ReviewRun, error)
+	// SetSuspects anota cuántas sospechosas sin revisar halló la última búsqueda.
+	SetSuspects(ctx context.Context, project string, n int, at time.Time) error
+	// Begin reserva la revisión del proyecto de forma atómica. Devuelve false si otra sigue en curso
+	// (empezó después de abandonedBefore) o si la última terminó después de finishedBefore.
+	Begin(ctx context.Context, project string, now, abandonedBefore, finishedBefore time.Time) (bool, error)
+	// Finish cierra la revisión en curso.
+	Finish(ctx context.Context, project string, at time.Time) error
+}
+
+// RepoInspector describe el repositorio Git que contiene dir. Falla si dir no está en uno.
+type RepoInspector interface {
+	Snapshot(ctx context.Context, dir string) (domain.RepoSnapshot, error)
+}
+
 // SessionRepo persiste y recupera sesiones.
 type SessionRepo interface {
 	// Create abre una sesión nueva.

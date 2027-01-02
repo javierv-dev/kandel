@@ -57,6 +57,11 @@ func (claudeCode) versionFile(home string) string {
 	return filepath.Join(home, ".claude", "kandel", "VERSION")
 }
 
+// reviewerFile es el subagente de revisión. La carpeta es del usuario: uninstall borra solo este archivo.
+func (claudeCode) reviewerFile(home string) string {
+	return filepath.Join(home, ".claude", "agents", "kandel-revisor.md")
+}
+
 func (c claudeCode) Install(home, version string, out io.Writer) error {
 	_, skillFile, scriptsDir, mcpFile, settingsFile := c.paths(home)
 
@@ -72,6 +77,12 @@ func (c claudeCode) Install(home, version string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "✓ skill de seed escrita en %s\n", seedSkillFile)
+
+	// 1c. Subagente que revisa memorias contra el repositorio.
+	if err := writeAsset("assets/agents/kandel-revisor.md", c.reviewerFile(home), 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "✓ subagente de revisión escrito en %s\n", c.reviewerFile(home))
 
 	// 2. Scripts de hook.
 	scripts, err := writeAssetTree("assets/scripts", scriptsDir, 0o755)
@@ -148,7 +159,10 @@ func (c claudeCode) Uninstall(home string, out io.Writer) error {
 	if err := os.RemoveAll(filepath.Join(claudeDir, "kandel")); err != nil {
 		return fmt.Errorf("borrar scripts: %w", err)
 	}
-	fmt.Fprintln(out, "✓ skills y scripts borrados")
+	if err := os.Remove(c.reviewerFile(home)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("borrar subagente de revisión: %w", err)
+	}
+	fmt.Fprintln(out, "✓ skills, subagente y scripts borrados")
 
 	// 4. Quita el agente del registro de instalados y, si era el activo, reasigna al que quede (o lo
 	// desconfigura si no queda ninguno) — §22.D.

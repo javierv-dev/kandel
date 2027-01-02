@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/javierv-dev/kandel/internal/domain"
 	"github.com/javierv-dev/kandel/internal/ports"
@@ -580,5 +581,47 @@ func handleWarmup(svc Services) http.HandlerFunc {
 			}
 		}()
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "warm-up lanzado"})
+	}
+}
+
+// handleReviewStatus devuelve lo que necesita el aviso de inicio de sesión.
+func handleReviewStatus(svc Services) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc.Review == nil {
+			writeError(w, http.StatusServiceUnavailable, "revisión no disponible")
+			return
+		}
+		status, err := svc.Review.Status(r.Context(), r.URL.Query().Get("project"))
+		if err != nil {
+			writeError(w, statusForError(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	}
+}
+
+// handleReviewRefresh lanza en segundo plano la búsqueda de memorias desactualizadas y responde 202.
+func handleReviewRefresh(svc Services) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc.Review == nil {
+			writeError(w, http.StatusServiceUnavailable, "revisión no disponible")
+			return
+		}
+		var req struct {
+			Project string `json:"project"`
+			Dir     string `json:"dir"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Project == "" || req.Dir == "" {
+			writeError(w, http.StatusBadRequest, "project y dir son obligatorios")
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := svc.Review.Refresh(ctx, req.Project, req.Dir); err != nil {
+				log.Printf("revisión de memorias: %s: %v", req.Project, err)
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "búsqueda lanzada"})
 	}
 }

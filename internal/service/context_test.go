@@ -144,6 +144,10 @@ func TestContextHealthTooManyNormatives(t *testing.T) {
 	if !strings.Contains(out, "demasiadas normativas") {
 		t.Errorf("debe avisar de demasiadas normativas:\n%s", out)
 	}
+	quiet := NewContextService(memories, &fakeRelations{}, WithoutNormativeWarning())
+	if out, err := quiet.Format(ctx, "kandel", domain.Scope("")); err != nil || strings.Contains(out, "demasiadas normativas") {
+		t.Errorf("WithoutNormativeWarning debe quitar el aviso (err=%v):\n%s", err, out)
+	}
 	// Verificadas → sin banner "sin verificar".
 	if strings.Contains(out, "sin verificar") {
 		t.Errorf("normativas verificadas no deben disparar el aviso de sin verificar:\n%s", out)

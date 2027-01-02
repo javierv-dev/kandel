@@ -273,3 +273,35 @@ func (c *client) fetchRelevant(ctx context.Context, project, prompt string, excl
 	}
 	return out.Context, out.IDs
 }
+
+// reviewStatus es la respuesta de GET /review/status.
+type reviewStatus struct {
+	Suspects int  `json:"suspects"`
+	Awaiting int  `json:"awaiting"`
+	Due      bool `json:"due"`
+}
+
+// fetchReviewStatus lee el resultado de la última búsqueda; el cero si el daemon no responde.
+func (c *client) fetchReviewStatus(ctx context.Context, project string) reviewStatus {
+	reqCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.base+"/review/status?project="+url.QueryEscape(project), nil)
+	if err != nil {
+		return reviewStatus{}
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return reviewStatus{}
+	}
+	defer resp.Body.Close()
+	var out reviewStatus
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return reviewStatus{}
+	}
+	return out
+}
+
+// triggerReviewRefresh pide buscar memorias desactualizadas para el próximo inicio (responde 202).
+func (c *client) triggerReviewRefresh(ctx context.Context, project, dir string) (string, error) {
+	return c.postJSON(ctx, "/review/refresh", map[string]string{"project": project, "dir": dir})
+}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/javierv-dev/kandel/internal/adapter/clock"
 	"github.com/javierv-dev/kandel/internal/adapter/embedding"
+	"github.com/javierv-dev/kandel/internal/adapter/gitrepo"
 	"github.com/javierv-dev/kandel/internal/adapter/httpsync"
 	"github.com/javierv-dev/kandel/internal/adapter/llm"
 	"github.com/javierv-dev/kandel/internal/adapter/release"
@@ -127,11 +128,16 @@ func run(args []string) error {
 	// arrastrar un cursor ajeno que haría saltarse filas.
 	syncService := service.NewSyncService(syncRepo, syncClient, memoryRepo, uow, config.Resolve(config.SyncToken),
 		service.WithSyncHubURL(config.Resolve(config.SyncURL)))
+	normativeWarning := service.WithNormativeThreshold(normativeThreshold())
+	if config.ReviewAutoEnabled() {
+		normativeWarning = service.WithoutNormativeWarning()
+	}
 	contextService := service.NewContextService(memoryRepo, relationRepo,
-		service.WithNormativeThreshold(normativeThreshold()),
+		normativeWarning,
 		service.WithJournalOpen(contextJournalOpen()),
 		service.WithSyncConflicts(syncRepo))
 	usageService := service.NewUsageService(usageRepo, memoryRepo, clk)
+	reviewService := service.NewReviewService(memoryRepo, usageRepo, sqlite.NewReviewRepo(db), gitrepo.Inspector{}, uow, clk, reviewMax(), reviewInterval())
 	projectMigrator := service.NewProjectMigrator(memoryRepo, sessionRepo, promptRepo, uow)
 	threadService := service.NewThreadService(memoryRepo, relationRepo, uow, clk)
 	// El seed construye su generador bajo demanda: el agente y el modelo se resuelven en el comando
@@ -161,6 +167,7 @@ func run(args []string) error {
 		Sync:          syncService,
 		Context:       contextService,
 		Usage:         usageService,
+		Review:        reviewService,
 		Project:       projectMigrator,
 		Seed:          seedService,
 		Thread:        threadService,
@@ -291,6 +298,17 @@ func conflictTitleCutoff() float64 {
 		return 0
 	}
 	return f
+}
+
+// reviewMax y reviewInterval leen los límites de la revisión; 0 (o inválido) deja los del servicio.
+func reviewMax() int {
+	n, _ := strconv.Atoi(strings.TrimSpace(config.Resolve(config.ReviewMax)))
+	return n
+}
+
+func reviewInterval() time.Duration {
+	d, _ := time.ParseDuration(strings.TrimSpace(config.Resolve(config.ReviewInterval)))
+	return d
 }
 
 // conflictTopK lee el top-K de la detección de KANDEL_CONFLICT_TOPK; 0 (o inválido) deja el valor

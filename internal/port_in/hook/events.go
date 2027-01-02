@@ -16,7 +16,7 @@ func (r *runner) sessionStart(p payload) error {
 	dirName := rootDirProjectName(p.CWD)
 	r.klog(fmt.Sprintf("inicio: session_id=%s project=%s dir=%s cwd=%s", orQ(p.SessionID), orQ(project), orQ(dirName), orQ(p.CWD)))
 
-	ctxText, _ := r.prepareStartup(project, p)
+	ctxText, daemonUp := r.prepareStartup(project, p)
 
 	// Inyecta los banners (desalineación / versión nueva / discrepancia de nombre de proyecto / fallos
 	// del juez o eventos del sistema, si aplican) + el protocolo + los metadatos internos
@@ -31,7 +31,36 @@ func (r *runner) sessionStart(p payload) error {
 	if ctxText != "" {
 		fmt.Fprintf(r.out, "\n%s\n", ctxText)
 	}
+	if daemonUp && config.ReviewAutoEnabled() {
+		fmt.Fprint(r.out, r.reviewBanner(project, p.CWD))
+	}
 	return nil
+}
+
+// reviewBanner pide revisar memorias si la última búsqueda halló sospechosas, y lanza la siguiente. Un
+// hook no puede lanzar un subagente: solo puede pedírselo al agente principal, así que si este no lo
+// hace, las sospechosas siguen anotadas y el aviso vuelve en la próxima sesión.
+func (r *runner) reviewBanner(project, dir string) string {
+	if project == "" || dir == "" {
+		return ""
+	}
+	st := r.client.fetchReviewStatus(r.ctx, project)
+	code, err := r.client.triggerReviewRefresh(r.ctx, project, dir)
+	r.klogResultado("POST /review/refresh", code, err)
+
+	var b strings.Builder
+	if st.Due {
+		fmt.Fprintf(&b, "- %d memoria(s) pueden estar desactualizadas frente al repositorio. Junto con la primera petición del usuario, "+
+			"y sin retrasarla, carga mem_review, llama a action=start (project=%s, dir=%s) y sigue los pasos que devuelve.\n", st.Suspects, project, dir)
+	}
+	if st.Awaiting > 0 {
+		fmt.Fprintf(&b, "- %d propuesta(s) de una revisión anterior esperan la decisión del usuario. Díselo en una línea; si quiere verlas, "+
+			"mem_review action=list.\n", st.Awaiting)
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return "\n### Revisión de memorias\n" + b.String()
 }
 
 // prepareStartup corre los efectos de arranque de sesión —asegura el daemon, crea/reactiva la
