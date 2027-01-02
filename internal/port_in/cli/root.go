@@ -140,6 +140,11 @@ type UsageUseCases interface {
 	RebaseDormant(ctx context.Context) (int, error)
 }
 
+// ReviewUseCases busca memorias que el repositorio pudo haber dejado atrás (`kandel review`).
+type ReviewUseCases interface {
+	Scan(ctx context.Context, project, dir string) ([]service.ReviewCandidate, int, error)
+}
+
 // App agrupa los casos de uso ya construidos y los flujos de salida. El wiring real (qué
 // adaptador concreto hay detrás de cada interfaz) vive en cmd/kandel/main.go; la CLI solo ve
 // las interfaces.
@@ -162,6 +167,7 @@ type App struct {
 	Thread      ThreadUseCases
 	Maintenance MaintenanceUseCases
 	Usage       UsageUseCases
+	Review      ReviewUseCases
 
 	In  io.Reader // entrada para confirmaciones interactivas (por defecto os.Stdin)
 	Out io.Writer

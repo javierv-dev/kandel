@@ -17,6 +17,7 @@ import (
 
 	"github.com/javierv-dev/kandel/internal/adapter/clock"
 	"github.com/javierv-dev/kandel/internal/adapter/embedding"
+	"github.com/javierv-dev/kandel/internal/adapter/gitrepo"
 	"github.com/javierv-dev/kandel/internal/adapter/httpsync"
 	"github.com/javierv-dev/kandel/internal/adapter/llm"
 	"github.com/javierv-dev/kandel/internal/adapter/release"
@@ -171,6 +172,7 @@ func run(args []string) error {
 		Sync:          syncService,
 		Context:       contextService,
 		Usage:         usageService,
+		Review:        service.NewReviewService(memoryRepo, usageRepo, gitrepo.Inspector{}),
 		Project:       projectMigrator,
 		Seed:          seedService,
 		Thread:        threadService,

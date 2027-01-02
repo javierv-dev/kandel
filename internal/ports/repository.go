@@ -131,6 +131,11 @@ type UsageRepo interface {
 	Rebase(ctx context.Context, ids []int64, at time.Time) error
 }
 
+// RepoInspector describe el repositorio Git que contiene dir. Falla si dir no está en uno.
+type RepoInspector interface {
+	Snapshot(ctx context.Context, dir string) (domain.RepoSnapshot, error)
+}
+
 // SessionRepo persiste y recupera sesiones.
 type SessionRepo interface {
 	// Create abre una sesión nueva.
